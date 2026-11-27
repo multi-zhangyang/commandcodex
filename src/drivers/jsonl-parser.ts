@@ -1,0 +1,325 @@
+import type { ParsedEvent, TokenUsage } from "../types.js";
+
+export interface JsonlSnapshot {
+  sessionId?: string;
+  usage?: TokenUsage;
+  lastAgentMessage?: string;
+  commandsRun: string[];
+  filesTouched: string[];
+  recentActivity: string[];
+  rawTailLines: string[];
+  errors: string[];
+}
+
+const MAX_COMMANDS = 30;
+const MAX_FILES = 100;
+const MAX_ACTIVITY = 25;
+const MAX_RAW_TAIL = 40;
+const MAX_ERRORS = 20;
+
+function asRecord(val: unknown): Record<string, unknown> | undefined {
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    return val as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function asString(val: unknown): string | undefined {
+  return typeof val === "string" && val.length > 0 ? val : undefined;
+}
+
+function asNumber(val: unknown): number | undefined {
+  return typeof val === "number" && Number.isFinite(val) ? val : undefined;
+}
+
+function extractTextFromContent(val: unknown): string | undefined {
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) {
+    const chunks: string[] = [];
+    for (const part of val) {
+      const rec = asRecord(part);
+      const t = asString(rec?.text) ?? asString(rec?.content);
+      if (t) chunks.push(t);
+    }
+    return chunks.length > 0 ? chunks.join("\n") : undefined;
+  }
+  return undefined;
+}
+
+function pushBounded(list: string[], item: string, limit: number): void {
+  if (!item) return;
+  list.push(item);
+  if (list.length > limit) {
+    list.splice(0, list.length - limit);
+  }
+}
+
+function pushUniqueBounded(list: string[], item: string, limit: number): void {
+  if (!item) return;
+  if (!list.includes(item)) {
+    pushBounded(list, item, limit);
+  }
+}
+
+function parseUsage(raw: unknown): TokenUsage | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const input = asNumber(rec.input_tokens);
+  const cached = asNumber(rec.cached_input_tokens);
+  const output = asNumber(rec.output_tokens);
+  if (input === undefined && cached === undefined && output === undefined) {
+    return undefined;
+  }
+  return {
+    input_tokens: input,
+    cached_input_tokens: cached,
+    output_tokens: output,
+  };
+}
+
+/**
+ * Tolerant, duck-typed JSONL stream parser.
+ * Never throws on malformed lines or future CLI schema changes.
+ */
+export class JsonlStreamParser {
+  private buffer = "";
+  private sessionId?: string;
+  private usage?: TokenUsage;
+  private lastAgentMessage?: string;
+  private readonly commandsRun: string[] = [];
+  private readonly filesTouched: string[] = [];
+  private readonly recentActivity: string[] = [];
+  private readonly rawTailLines: string[] = [];
+  private readonly errors: string[] = [];
+
+  push(chunk: string): ParsedEvent[] {
+    this.buffer += chunk;
+    const events: ParsedEvent[] = [];
+    let idx = this.buffer.indexOf("\n");
+    while (idx !== -1) {
+      const line = this.buffer.slice(0, idx).replace(/\r$/, "");
+      this.buffer = this.buffer.slice(idx + 1);
+      if (line.trim().length > 0) {
+        events.push(this.parseLine(line));
+      }
+      idx = this.buffer.indexOf("\n");
+    }
+    return events;
+  }
+
+  flush(): ParsedEvent[] {
+    const remaining = this.buffer.replace(/\r$/, "").trim();
+    this.buffer = "";
+    if (!remaining) return [];
+    return [this.parseLine(remaining)];
+  }
+
+  parseLine(line: string): ParsedEvent {
+    const timestamp = new Date().toISOString();
+    pushBounded(this.rawTailLines, line, MAX_RAW_TAIL);
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      pushBounded(this.recentActivity, line.slice(0, 200), MAX_ACTIVITY);
+      return { kind: "raw", timestamp, text: line };
+    }
+
+    const obj = asRecord(parsed);
+    if (!obj) {
+      return { kind: "raw", timestamp, text: line };
+    }
+
+    const sessionId =
+      asString(obj.thread_id) ??
+      asString(obj.session_id) ??
+      asString(asRecord(obj.thread)?.id) ??
+      asString(asRecord(obj.session)?.id);
+    if (sessionId) {
+      this.sessionId = sessionId;
+    }
+
+    const usage =
+      parseUsage(obj.usage) ?? parseUsage(asRecord(obj.turn)?.usage);
+    if (usage) {
+      this.usage = usage;
+    }
+
+    const type = asString(obj.type) ?? "";
+
+    if (type === "thread.started" || type === "session.started") {
+      pushBounded(
+        this.recentActivity,
+        `session started${sessionId ? `: ${sessionId}` : ""}`,
+        MAX_ACTIVITY,
+      );
+      return { kind: "thread_started", timestamp, sessionId, raw: obj };
+    }
+
+    if (type === "turn.started") {
+      pushBounded(this.recentActivity, "turn started", MAX_ACTIVITY);
+      return { kind: "turn_started", timestamp, raw: obj };
+    }
+
+    if (type === "turn.completed") {
+      pushBounded(this.recentActivity, "turn completed", MAX_ACTIVITY);
+      return { kind: "turn_completed", timestamp, usage, raw: obj };
+    }
+
+    if (type === "turn.failed" || type === "error") {
+      const errMsg =
+        asString(asRecord(obj.error)?.message) ??
+        asString(obj.message) ??
+        asString(obj.error) ??
+        "Unknown worker error";
+      pushBounded(this.errors, errMsg, MAX_ERRORS);
+      pushBounded(this.recentActivity, `error: ${errMsg}`, MAX_ACTIVITY);
+      return { kind: "turn_failed", timestamp, text: errMsg, raw: obj };
+    }
+
+    if (type.startsWith("item.") || asRecord(obj.item)) {
+      return this.parseItemEvent(type, obj, timestamp);
+    }
+
+    // Fallback: extract any plausible assistant message field from unfamiliar schemas.
+    const fallbackText =
+      asString(obj.text) ??
+      asString(obj.message) ??
+      extractTextFromContent(obj.content);
+    if (fallbackText) {
+      this.lastAgentMessage = fallbackText;
+      pushBounded(this.recentActivity, fallbackText.slice(0, 160), MAX_ACTIVITY);
+    }
+
+    return {
+      kind: "unknown",
+      timestamp,
+      sessionId,
+      usage,
+      text: fallbackText,
+      raw: obj,
+    };
+  }
+
+  private parseItemEvent(
+    eventType: string,
+    obj: Record<string, unknown>,
+    timestamp: string,
+  ): ParsedEvent {
+    const item = asRecord(obj.item) ?? obj;
+    const itemType = asString(item.type) ?? "";
+    const status = asString(item.status) ?? eventType;
+
+    if (
+      itemType === "agent_message" ||
+      itemType === "assistant_message" ||
+      itemType === "message"
+    ) {
+      const text =
+        asString(item.text) ??
+        extractTextFromContent(item.content) ??
+        asString(item.message);
+      if (text) {
+        this.lastAgentMessage = text;
+        pushBounded(this.recentActivity, `message: ${text.slice(0, 140)}`, MAX_ACTIVITY);
+      }
+      return { kind: "agent_message", timestamp, text, status, raw: obj };
+    }
+
+    if (itemType === "reasoning") {
+      const text =
+        asString(item.text) ?? extractTextFromContent(item.content);
+      if (text) {
+        pushBounded(this.recentActivity, `thinking: ${text.slice(0, 120)}`, MAX_ACTIVITY);
+      }
+      return { kind: "reasoning", timestamp, text, status, raw: obj };
+    }
+
+    if (
+      itemType === "command_execution" ||
+      itemType === "command" ||
+      itemType === "shell" ||
+      asString(item.command)
+    ) {
+      const command =
+        asString(item.command) ??
+        (Array.isArray(item.cmd) ? item.cmd.map(String).join(" ") : undefined) ??
+        asString(item.aggregated_output);
+      const exitCode = asNumber(item.exit_code);
+      if (command && (eventType === "item.completed" || eventType === "item.started" || !eventType.startsWith("item.updated"))) {
+        const label =
+          exitCode !== undefined ? `${command} (exit ${exitCode})` : command;
+        pushUniqueBounded(this.commandsRun, label, MAX_COMMANDS);
+        pushBounded(this.recentActivity, `cmd: ${label.slice(0, 140)}`, MAX_ACTIVITY);
+      }
+      return {
+        kind: "command",
+        timestamp,
+        command,
+        exitCode,
+        status,
+        raw: obj,
+      };
+    }
+
+    if (
+      itemType === "file_change" ||
+      itemType === "patch" ||
+      itemType === "edit" ||
+      Array.isArray(item.changes)
+    ) {
+      const files: string[] = [];
+      if (Array.isArray(item.changes)) {
+        for (const ch of item.changes) {
+          const rec = asRecord(ch);
+          const fp = asString(rec?.path) ?? asString(rec?.file);
+          if (fp) files.push(fp);
+        }
+      }
+      const singlePath = asString(item.path) ?? asString(item.file);
+      if (singlePath) files.push(singlePath);
+
+      for (const f of files) {
+        pushUniqueBounded(this.filesTouched, f, MAX_FILES);
+      }
+      if (files.length > 0) {
+        pushBounded(
+          this.recentActivity,
+          `files: ${files.join(", ").slice(0, 140)}`,
+          MAX_ACTIVITY,
+        );
+      }
+      return { kind: "file_change", timestamp, files, status, raw: obj };
+    }
+
+    if (itemType === "error") {
+      const errMsg = asString(item.message) ?? asString(item.text) ?? "item error";
+      pushBounded(this.errors, errMsg, MAX_ERRORS);
+      return { kind: "error", timestamp, text: errMsg, status, raw: obj };
+    }
+
+    const fallbackText =
+      asString(item.text) ?? extractTextFromContent(item.content);
+    return {
+      kind: "unknown",
+      timestamp,
+      text: fallbackText,
+      status,
+      raw: obj,
+    };
+  }
+
+  getSnapshot(): JsonlSnapshot {
+    return {
+      sessionId: this.sessionId,
+      usage: this.usage,
+      lastAgentMessage: this.lastAgentMessage,
+      commandsRun: [...this.commandsRun],
+      filesTouched: [...this.filesTouched],
+      recentActivity: [...this.recentActivity],
+      rawTailLines: [...this.rawTailLines],
+      errors: [...this.errors],
+    };
+  }
+}

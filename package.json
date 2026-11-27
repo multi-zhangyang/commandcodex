@@ -1,0 +1,34 @@
+{
+  "name": "commandcodex",
+  "version": "0.1.0",
+  "description": "Plugin-first MCP supervisor and live spectator CLI for orchestrating Codex CLI (and other CLI workers) from Antigravity.",
+  "type": "module",
+  "bin": {
+    "commandcodex": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:test": "tsc -p tsconfig.test.json",
+    "test": "npm run build && npm run build:test && node --test dist-test/test/*.test.js",
+    "install:agy": "npm run build && node scripts/install-agy.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "codex",
+    "mcp",
+    "agent",
+    "orchestrator"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.1",
+    "zod": "^3.24.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

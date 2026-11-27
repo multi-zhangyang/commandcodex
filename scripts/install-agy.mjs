@@ -1,0 +1,117 @@
+#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+const distEntry = path.join(repoRoot, "dist", "index.js");
+const pluginSrc = path.join(repoRoot, "plugin");
+
+function parseFlags(argv) {
+  const flags = {
+    permissionMode: process.env.COMMANDCODEX_PERMISSION_MODE || "inherit",
+    mcpOnly: false,
+    skipValidate: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--mcp-only") flags.mcpOnly = true;
+    else if (arg === "--skip-validate") flags.skipValidate = true;
+    else if (arg === "--permission-mode" && argv[i + 1]) {
+      flags.permissionMode = argv[++i];
+    }
+  }
+  return flags;
+}
+
+function run(cmd, args, opts = {}) {
+  return execFileSync(cmd, args, {
+    stdio: "inherit",
+    ...opts,
+  });
+}
+
+function installCliSymlink() {
+  if (!fs.existsSync(distEntry)) {
+    throw new Error(`Build output missing at ${distEntry}. Run "npm run build" first.`);
+  }
+  fs.chmodSync(distEntry, 0o755);
+  const localBin = path.join(os.homedir(), ".local", "bin");
+  fs.mkdirSync(localBin, { recursive: true });
+  const linkPath = path.join(localBin, "commandcodex");
+  try {
+    const stat = fs.lstatSync(linkPath);
+    if (stat.isSymbolicLink() || stat.isFile()) {
+      fs.unlinkSync(linkPath);
+    }
+  } catch {
+    // Link does not exist yet.
+  }
+  fs.symlinkSync(distEntry, linkPath);
+  console.log(`[install] Symlinked CLI: ${linkPath} -> ${distEntry}`);
+}
+
+function buildStagedPlugin(permissionMode) {
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "commandcodex-plugin-"));
+  const stagedPlugin = path.join(stagingRoot, "commandcodex");
+  fs.cpSync(pluginSrc, stagedPlugin, { recursive: true });
+
+  const envBlock = {};
+  if (permissionMode && permissionMode !== "inherit") {
+    envBlock.COMMANDCODEX_PERMISSION_MODE = permissionMode;
+  }
+  if (process.env.COMMANDCODEX_EXTRA_ARGS) {
+    envBlock.COMMANDCODEX_EXTRA_ARGS = process.env.COMMANDCODEX_EXTRA_ARGS;
+  }
+
+  const serverConfig = {
+    command: process.execPath,
+    args: [distEntry, "mcp"],
+  };
+  if (Object.keys(envBlock).length > 0) {
+    serverConfig.env = envBlock;
+  }
+
+  fs.writeFileSync(
+    path.join(stagedPlugin, "mcp_config.json"),
+    `${JSON.stringify({ mcpServers: { commandcodex: serverConfig } }, null, 2)}\n`,
+    "utf8",
+  );
+
+  return { stagingRoot, stagedPlugin };
+}
+
+function main() {
+  const flags = parseFlags(process.argv.slice(2));
+  installCliSymlink();
+
+  if (flags.mcpOnly) {
+    const args = ["mcp", "add"];
+    if (flags.permissionMode !== "inherit") {
+      args.push("--env", `COMMANDCODEX_PERMISSION_MODE=${flags.permissionMode}`);
+    }
+    args.push("commandcodex", process.execPath, distEntry, "mcp");
+    run("agy", args);
+    console.log("[install] Registered commandcodex MCP server via `agy mcp add`.");
+    return;
+  }
+
+  const { stagingRoot, stagedPlugin } = buildStagedPlugin(flags.permissionMode);
+  try {
+    if (!flags.skipValidate) {
+      console.log("[install] Validating staged plugin with `agy plugin validate --strict`...");
+      run("agy", ["plugin", "validate", stagedPlugin, "--strict"]);
+    }
+    console.log("[install] Installing plugin into Antigravity...");
+    run("agy", ["plugin", "install", stagedPlugin]);
+    console.log("[install] Done! Start a new `agy` session to use `commandcodex`.");
+    console.log("[install] Live watch command: commandcodex watch");
+  } finally {
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
+  }
+}
+
+main();
