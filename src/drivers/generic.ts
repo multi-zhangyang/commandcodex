@@ -1,0 +1,145 @@
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { buildAugmentedEnv, resolveBinary } from "../config.js";
+import type {
+  DriverCallbacks,
+  DriverCapabilities,
+  DriverHealth,
+  WorkerDriver,
+  WorkerHandle,
+  WorkerRunRequest,
+} from "../types.js";
+import {
+  createBoundedLineReader,
+  forceKillProcessGroup,
+  killProcessGroup,
+} from "./process-group.js";
+
+export interface GenericWorkerConfig {
+  name: string;
+  command: string;
+  args?: string[];
+  readOnlyArgs?: string[];
+  resumeArgs?: string[];
+  versionArgs?: string[];
+  takeoverTemplate?: string;
+}
+
+const execFileAsync = promisify(execFile);
+
+/** Executable adapter with configured arguments and a prompt delivered on stdin. */
+export class GenericExecDriver implements WorkerDriver {
+  readonly name: string;
+  readonly capabilities: DriverCapabilities;
+
+  constructor(private readonly cfg: GenericWorkerConfig) {
+    this.name = cfg.name;
+    this.capabilities = {
+      resume: Boolean(cfg.resumeArgs?.length),
+      readOnly: Boolean(cfg.readOnlyArgs?.length),
+    };
+  }
+
+  start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle {
+    if (req.kind === "followup" && !req.sessionId) {
+      throw new Error(`Worker "${this.name}" followup requires a valid sessionId`);
+    }
+
+    const env = buildAugmentedEnv(req.env ?? process.env);
+    const resolved = resolveBinary(this.cfg.command, env.PATH) ?? this.cfg.command;
+    const args = [...(this.cfg.args ?? [])];
+    if (req.permissionMode === "read-only") {
+      args.push(...(this.cfg.readOnlyArgs ?? []));
+    }
+    if (req.kind === "followup") {
+      args.push(...(this.cfg.resumeArgs ?? []).map((arg) =>
+        arg.replaceAll("{{session_id}}", () => req.sessionId!),
+      ));
+    }
+    args.push(...req.extraArgs);
+
+    const child = spawn(resolved, args, {
+      cwd: req.cwd,
+      env,
+      detached: true,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    callbacks.onSpawned?.(child.pid);
+
+    const stdout = createBoundedLineReader(callbacks.onStdoutLine);
+    let exited = false;
+    const finish = (exitCode: number | null, signal: string | null, error?: string) => {
+      if (exited) return;
+      exited = true;
+      stdout.flush();
+      callbacks.onExit({ exitCode, signal, error });
+    };
+
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => callbacks.onStderrChunk(chunk));
+    child.on("error", (err: Error) => {
+      finish(null, null, `Failed to spawn worker "${this.name}" (${resolved}): ${err.message}`);
+    });
+    child.on("close", (code, signal) => finish(code, signal));
+
+    child.stdin.on("error", () => {
+      // The worker may exit or close stdin before consuming the prompt (EPIPE).
+    });
+    child.stdin.end(req.prompt);
+
+    let killTimer: NodeJS.Timeout | undefined;
+    return {
+      pid: child.pid,
+      cancel: (graceMs?: number) => {
+        if (killTimer) clearTimeout(killTimer);
+        killTimer = killProcessGroup(child.pid, graceMs);
+      },
+      forceKill: () => {
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+        forceKillProcessGroup(child.pid);
+      },
+    };
+  }
+
+  async checkHealth(baseEnv: NodeJS.ProcessEnv = process.env): Promise<DriverHealth> {
+    const env = buildAugmentedEnv(baseEnv);
+    const binPath = resolveBinary(this.cfg.command, env.PATH);
+    if (!binPath) {
+      return {
+        ok: false,
+        worker: this.name,
+        error: `Worker executable "${this.cfg.command}" not found in PATH`,
+      };
+    }
+
+    try {
+      const { stdout, stderr } = await execFileAsync(
+        binPath,
+        this.cfg.versionArgs ?? ["--version"],
+        { env, timeout: 5000, maxBuffer: 64 * 1024 },
+      );
+      return {
+        ok: true,
+        worker: this.name,
+        binPath,
+        version: (stdout || stderr).trim() || "unknown",
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        worker: this.name,
+        binPath,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  takeoverCommand(sessionId: string): string {
+    return this.cfg.takeoverTemplate?.replaceAll("{{session_id}}", () => sessionId) ?? "";
+  }
+}

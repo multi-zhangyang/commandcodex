@@ -39,6 +39,9 @@ commandcodex watch [job_id]  # 分屏实时围观 Codex 动态
 | `COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS` | `900` | 单次任务硬超时秒数 |
 | `COMMANDCODEX_DEFAULT_MAX_REWORK` | `3` | 返工熔断上限轮次 |
 | `COMMANDCODEX_DEFAULT_MODEL` | 空 | 可选默认模型覆盖 |
+| `COMMANDCODEX_MAX_LOG_BYTES` | `10485760` (10 MiB) | 单个任务 `events.jsonl` / `stderr.log` 的最大字节上限 |
+| `COMMANDCODEX_WORKERS_FILE` | `~/.commandcodex/workers.json` | 通用可配置 CLI Worker 清单路径 |
+| `COMMANDCODEX_WORKERS_JSON` | 空 | 内联 JSON 数组形式声明额外 CLI Worker |
 
 ## MCP 工具列表
 
@@ -48,8 +51,23 @@ commandcodex watch [job_id]  # 分屏实时围观 Codex 动态
 - `worker_wait`：等待后台任务完成
 - `worker_status`：查看单任务或最近任务状态
 - `worker_cancel`：按进程组终止卡死/跑偏任务
-- `worker_inspect`：按需查看 `summary` / `last_message` / `events` / `stderr` / `prompt` / `diff`
+- `worker_inspect`：按需查看 `summary` / `last_message` / `events` / `stderr` / `prompt` / `diff`（对 `events` 与 `stderr` 按字节窗口直接读尾部）
 
-## 扩展其他 CLI Worker
+## 零代码扩展其他 CLI Worker
 
-实现 `src/drivers/driver.ts` 中的 `WorkerDriver` 接口，并在 `src/index.ts` 的 `DriverRegistry` 中注册即可复用全套 MCP、Auto-Async、Git 证据采集与 Watch 看板。
+通过 `~/.commandcodex/workers.json`（或 `COMMANDCODEX_WORKERS_JSON`）直接接入任意 CLI 工具，无需改 TypeScript 代码：
+
+```json
+[
+  {
+    "name": "claude",
+    "command": "claude",
+    "args": ["-p", "--output-format", "stream-json"],
+    "readOnlyArgs": ["--permission-mode", "plan"],
+    "resumeArgs": ["--resume", "{{session_id}}"],
+    "takeoverTemplate": "claude --resume {{session_id}}"
+  }
+]
+```
+
+如需深度定制，也可实现 `src/drivers/driver.ts` 中的 `WorkerDriver` 接口，并在 `src/drivers/registry.ts` 中注册。

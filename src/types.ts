@@ -81,6 +81,7 @@ export interface JobMeta {
   error?: string;
   usage?: TokenUsage;
   pid?: number;
+  logs_truncated?: boolean;
 }
 
 export interface JobBrief {
@@ -101,6 +102,7 @@ export interface JobBrief {
   recent_activity?: string[];
   last_message?: string;
   last_message_truncated?: boolean;
+  logs_truncated?: boolean;
   errors?: string[];
   error?: string;
   takeover_command?: string;
@@ -154,8 +156,15 @@ export interface DriverHealth {
   error?: string;
 }
 
+export interface DriverCapabilities {
+  resume: boolean;
+  readOnly: boolean;
+}
+
 export interface WorkerDriver {
   readonly name: string;
+  readonly capabilities?: DriverCapabilities;
+  sanitizeReadOnlyArgs?: (args: string[]) => string[];
   start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle;
   checkHealth(env?: NodeJS.ProcessEnv): Promise<DriverHealth>;
   takeoverCommand(sessionId: string): string;
@@ -164,6 +173,9 @@ export interface WorkerDriver {
 export interface AppConfig {
   codexBin: string;
   runsDir: string;
+  maxLogBytes: number;
+  workersFile?: string;
+  workersJson?: string;
   defaultWorker: string;
   defaultPermissionMode: PermissionMode;
   extraArgs: string[];

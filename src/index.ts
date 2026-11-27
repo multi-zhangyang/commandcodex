@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { loadConfig } from "./config.js";
 import { runDoctor, runList, runWatch } from "./cli/watch.js";
-import { CodexExecDriver } from "./drivers/codex.js";
-import { DriverRegistry } from "./drivers/driver.js";
+import { createDriverRegistry } from "./drivers/registry.js";
 import { JobManager } from "./jobs/manager.js";
 import { runMcpStdioServer } from "./mcp/server.js";
 import { RunStore } from "./store/run-store.js";
@@ -29,18 +28,17 @@ async function main(): Promise<void> {
   }
 
   const config = loadConfig();
-  const registry = new DriverRegistry();
-  registry.register(new CodexExecDriver(config.codexBin));
+  const registry = createDriverRegistry(config);
 
   if (cmd === "mcp") {
-    const store = new RunStore(config.runsDir);
+    const store = new RunStore(config.runsDir, config.maxLogBytes);
     const jobManager = new JobManager(config, store, registry);
     await runMcpStdioServer(jobManager);
     return;
   }
 
   if (cmd === "watch") {
-    const code = await runWatch(config, args[1]);
+    const code = await runWatch(config, args[1], registry);
     process.exitCode = code;
     return;
   }

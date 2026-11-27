@@ -1,6 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { filterReadOnlySafeArgs } from "../drivers/codex.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { collectFullDiff, collectGitEvidence } from "../git/inspector.js";
@@ -168,6 +167,10 @@ export class JobManager {
 
     const cwd = this.validateCwd(input.cwd ?? parentMeta?.cwd ?? process.cwd());
     const workerName = input.worker ?? parentMeta?.worker ?? this.config.defaultWorker;
+    const driver = this.registry.get(workerName);
+    if (driver.capabilities && !driver.capabilities.resume) {
+      throw new Error(`Worker "${driver.name}" does not support session resume`);
+    }
     const nextRound = (parentMeta?.rework_round ?? 0) + 1;
     const maxRounds =
       input.maxReworkRounds ??
@@ -175,7 +178,6 @@ export class JobManager {
       this.config.defaultMaxRework;
 
     if (nextRound > maxRounds && !input.force) {
-      const driver = this.registry.get(workerName);
       const jobId = parentMeta?.job_id ?? `session:${sessionId}`;
       return {
         job_id: jobId,
@@ -189,6 +191,7 @@ export class JobManager {
         max_rework_rounds: maxRounds,
         duration_ms: 0,
         commands_run: [],
+        logs_truncated: parentMeta?.logs_truncated || undefined,
         takeover_command: driver.takeoverCommand(sessionId),
         watch_command: `commandcodex watch ${jobId}`,
         artifacts_dir: parentMeta
@@ -232,17 +235,23 @@ export class JobManager {
 
   async review(input: ReviewInput): Promise<JobBrief> {
     const cwd = this.validateCwd(input.cwd);
+    const driver = this.registry.get(input.worker ?? this.config.defaultWorker);
+    if (driver.capabilities && !driver.capabilities.readOnly) {
+      throw new Error(`Worker "${driver.name}" does not support read-only mode`);
+    }
     const mode: ReviewMode = input.mode ?? "adversarial";
     const prompt = buildReviewPrompt(mode, input.scopeHint, input.focus);
 
     const effectiveExtraArgs =
-      input.extraArgs ?? filterReadOnlySafeArgs(this.config.extraArgs);
+      input.extraArgs ?? (driver.sanitizeReadOnlyArgs
+        ? driver.sanitizeReadOnlyArgs(this.config.extraArgs)
+        : this.config.extraArgs);
 
     return this.launchAndWait({
       kind: "review",
       cwd,
       prompt,
-      worker: input.worker ?? this.config.defaultWorker,
+      worker: driver.name,
       model: input.model ?? this.config.defaultModel,
       permissionMode: "read-only",
       extraArgs: effectiveExtraArgs,
@@ -451,6 +460,13 @@ export class JobManager {
     return Math.min(this.config.maxWaitSeconds, Math.max(0, seconds));
   }
 
+  private markLogsTruncated(active: ActiveJob): void {
+    if (active.meta.logs_truncated) return;
+    active.meta.logs_truncated = true;
+    active.meta.updated_at = new Date().toISOString();
+    this.store.writeMeta(active.meta);
+  }
+
   private async launchAndWait(params: {
     kind: JobKind;
     cwd: string;
@@ -469,6 +485,9 @@ export class JobManager {
     allowConcurrent: boolean;
   }): Promise<JobBrief> {
     const driver = this.registry.get(params.worker);
+    if (params.readOnly && driver.capabilities && !driver.capabilities.readOnly) {
+      throw new Error(`Worker "${driver.name}" does not support read-only mode`);
+    }
 
     if (!params.readOnly && !params.allowConcurrent) {
       const owners = this.activeWriteLocks.get(params.cwd);
@@ -566,7 +585,9 @@ export class JobManager {
           },
           onStdoutLine: (line) => {
             try {
-              this.store.appendEventLine(jobId, line);
+              if (this.store.appendEventLine(jobId, line).truncated) {
+                this.markLogsTruncated(active);
+              }
             } catch (err) {
               console.error(
                 `[commandcodex] appendEventLine error for ${jobId}:`,
@@ -599,7 +620,9 @@ export class JobManager {
           },
           onStderrChunk: (chunk) => {
             try {
-              this.store.appendStderr(jobId, chunk);
+              if (this.store.appendStderr(jobId, chunk).truncated) {
+                this.markLogsTruncated(active);
+              }
             } catch (err) {
               console.error(
                 `[commandcodex] appendStderr error for ${jobId}:`,
@@ -763,6 +786,7 @@ export class JobManager {
         commands_run: snap.commandsRun.slice(-15),
         last_message: boundedMsg.content || undefined,
         last_message_truncated: boundedMsg.truncated || undefined,
+        logs_truncated: active.meta.logs_truncated || undefined,
         errors: snap.errors.length > 0 ? snap.errors : undefined,
         error: active.meta.error,
         takeover_command: active.meta.session_id
@@ -831,6 +855,7 @@ export class JobManager {
       max_rework_rounds: active.meta.max_rework_rounds,
       duration_ms: Date.now() - active.startedAtMs,
       usage: active.meta.usage ?? snap.usage,
+      logs_truncated: active.meta.logs_truncated || undefined,
       commands_run: snap.commandsRun.slice(-10),
       recent_activity: snap.recentActivity.slice(-10),
       errors: snap.errors.length > 0 ? snap.errors : undefined,
@@ -846,6 +871,14 @@ export class JobManager {
   }
 
   private briefFromStoredMeta(meta: JobMeta): JobBrief {
+    let takeoverCommand: string | undefined;
+    if (meta.session_id) {
+      try {
+        takeoverCommand = this.registry.get(meta.worker).takeoverCommand(meta.session_id);
+      } catch {
+        // Historical jobs may refer to a driver that is no longer configured.
+      }
+    }
     return {
       job_id: meta.job_id,
       worker: meta.worker,
@@ -859,11 +892,10 @@ export class JobManager {
       duration_ms: meta.duration_ms ?? 0,
       exit_code: meta.exit_code,
       usage: meta.usage,
+      logs_truncated: meta.logs_truncated || undefined,
       commands_run: [],
       error: meta.error,
-      takeover_command: meta.session_id
-        ? `codex resume ${meta.session_id}`
-        : undefined,
+      takeover_command: takeoverCommand,
       watch_command: `commandcodex watch ${meta.job_id}`,
       artifacts_dir: this.store.runDir(meta.job_id),
     };

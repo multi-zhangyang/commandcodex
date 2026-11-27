@@ -1,9 +1,18 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type { InspectSection, JobBrief, JobMeta } from "../types.js";
 
 const DEFAULT_INSPECT_MAX_CHARS = 12_000;
+
+type LogFile = "events.jsonl" | "stderr.log";
+
+interface LogState {
+  bytes: number;
+  truncated: boolean;
+  endsWithNewline: boolean;
+}
 
 function formatTimestampForId(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -57,7 +66,16 @@ export function truncateHead(text: string, maxChars: number): {
  * Persistent disk repository for run artifacts under `<runsDir>/<jobId>/`.
  */
 export class RunStore {
-  constructor(readonly runsDir: string) {}
+  private readonly logStates = new Map<string, LogState>();
+
+  constructor(
+    readonly runsDir: string,
+    readonly maxLogBytes = 10 * 1024 * 1024,
+  ) {
+    if (!Number.isSafeInteger(maxLogBytes) || maxLogBytes <= 0) {
+      throw new RangeError("maxLogBytes must be a positive safe integer");
+    }
+  }
 
   ensureReady(): void {
     fs.mkdirSync(this.runsDir, { recursive: true });
@@ -94,6 +112,8 @@ export class RunStore {
     fs.writeFileSync(this.artifactPath(meta.job_id, "prompt.md"), prompt, "utf8");
     fs.writeFileSync(this.artifactPath(meta.job_id, "events.jsonl"), "", "utf8");
     fs.writeFileSync(this.artifactPath(meta.job_id, "stderr.log"), "", "utf8");
+    this.logStates.delete(this.artifactPath(meta.job_id, "events.jsonl"));
+    this.logStates.delete(this.artifactPath(meta.job_id, "stderr.log"));
   }
 
   writeMeta(meta: JobMeta): void {
@@ -103,16 +123,72 @@ export class RunStore {
     );
   }
 
-  appendEventLine(jobId: string, line: string): void {
-    fs.appendFileSync(
-      this.artifactPath(jobId, "events.jsonl"),
+  appendEventLine(jobId: string, line: string): { truncated: boolean } {
+    return this.appendLog(
+      jobId,
+      "events.jsonl",
       line.endsWith("\n") ? line : `${line}\n`,
-      "utf8",
     );
   }
 
-  appendStderr(jobId: string, chunk: string): void {
-    fs.appendFileSync(this.artifactPath(jobId, "stderr.log"), chunk, "utf8");
+  appendStderr(jobId: string, chunk: string): { truncated: boolean } {
+    return this.appendLog(jobId, "stderr.log", chunk);
+  }
+
+  private appendLog(jobId: string, file: LogFile, text: string): { truncated: boolean } {
+    const filePath = this.artifactPath(jobId, file);
+    const message = `...(log truncated at ${this.maxLogBytes} bytes)`;
+    const marker = file === "events.jsonl"
+      ? `${JSON.stringify({ type: "warning", message })}\n`
+      : `${message}\n`;
+    const state = this.getLogState(filePath, marker);
+    if (state.truncated) return { truncated: true };
+
+    const bytes = Buffer.byteLength(text, "utf8");
+    const remaining = Math.max(0, this.maxLogBytes - state.bytes);
+    if (bytes < remaining) {
+      fs.appendFileSync(filePath, text, "utf8");
+      state.bytes += bytes;
+      if (bytes > 0) state.endsWithNewline = text.endsWith("\n");
+      return { truncated: false };
+    }
+
+    // Keep complete event lines; stderr can use the remaining UTF-8 byte budget.
+    const payload = bytes <= remaining ? text : file === "events.jsonl"
+      ? ""
+      : new StringDecoder("utf8").write(Buffer.from(text, "utf8").subarray(0, remaining));
+    const payloadBytes = Buffer.byteLength(payload, "utf8");
+    const endsWithNewline = payloadBytes > 0 ? payload.endsWith("\n") : state.endsWithNewline;
+    const separator = state.bytes + payloadBytes > 0 && !endsWithNewline ? "\n" : "";
+    // The byte cap covers captured output, plus one bounded marker line.
+    const append = payload + separator + marker;
+    fs.appendFileSync(filePath, append, "utf8");
+    state.bytes += Buffer.byteLength(append, "utf8");
+    state.endsWithNewline = true;
+    state.truncated = true;
+    return { truncated: true };
+  }
+
+  private getLogState(filePath: string, marker: string): LogState {
+    const cached = this.logStates.get(filePath);
+    if (cached) return cached;
+    const state: LogState = { bytes: 0, truncated: false, endsWithNewline: true };
+    try {
+      const fd = fs.openSync(filePath, "r");
+      try {
+        state.bytes = fs.fstatSync(fd).size;
+        const tail = Buffer.alloc(Math.min(state.bytes, Buffer.byteLength(marker)));
+        const read = fs.readSync(fd, tail, 0, tail.length, state.bytes - tail.length);
+        state.truncated = tail.subarray(0, read).toString("utf8").endsWith(marker);
+        if (state.bytes > 0) state.endsWithNewline = tail[read - 1] === 10;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    this.logStates.set(filePath, state);
+    return state;
   }
 
   writeLastMessage(jobId: string, content: string): void {
@@ -211,13 +287,42 @@ export class RunStore {
       };
     }
 
-    let raw = fs.readFileSync(filePath, "utf8");
+    let raw: string;
+    let bytesTruncated = false;
+    if (section === "events" || section === "stderr") {
+      const fd = fs.openSync(filePath, "r");
+      try {
+        const size = fs.fstatSync(fd).size;
+        const readBytes = Math.max(maxChars * 4, 65536);
+        const offset = Math.max(0, size - readBytes);
+        const buffer = Buffer.alloc(Math.min(size, readBytes));
+        let read = 0;
+        while (read < buffer.length) {
+          const n = fs.readSync(fd, buffer, read, buffer.length - read, offset + read);
+          if (n === 0) break;
+          read += n;
+        }
+        let tail = buffer.subarray(0, read);
+        if (offset > 0) {
+          bytesTruncated = true;
+          const newline = tail.indexOf(10);
+          tail = newline === -1 ? tail.subarray(tail.length) : tail.subarray(newline + 1);
+        }
+        raw = tail.toString("utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } else {
+      raw = fs.readFileSync(filePath, "utf8");
+    }
     let linesTruncated = false;
 
     if (options.tailLines && options.tailLines > 0) {
       const lines = raw.split("\n");
+      const trailingNewline = raw.endsWith("\n");
+      if (trailingNewline) lines.pop();
       if (lines.length > options.tailLines) {
-        raw = lines.slice(lines.length - options.tailLines).join("\n");
+        raw = lines.slice(-options.tailLines).join("\n") + (trailingNewline ? "\n" : "");
         linesTruncated = true;
       }
     }
@@ -226,11 +331,16 @@ export class RunStore {
       section === "events" || section === "stderr"
         ? truncateTail(raw, maxChars)
         : truncateHead(raw, maxChars);
+    if (section === "events" && bounded.truncated) {
+      // Character clipping must not reintroduce a partial JSON event.
+      const newline = raw.indexOf("\n", Math.max(0, raw.length - maxChars - 1));
+      bounded.content = newline === -1 ? "" : raw.slice(newline + 1);
+    }
 
     return {
       file_path: filePath,
       content: bounded.content,
-      truncated: linesTruncated || bounded.truncated,
+      truncated: bytesTruncated || linesTruncated || bounded.truncated,
     };
   }
 }

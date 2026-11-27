@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { buildAugmentedEnv } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
+import { createDriverRegistry } from "../drivers/registry.js";
 import { RunStore } from "../store/run-store.js";
 import type { AppConfig, JobMeta, ParsedEvent } from "../types.js";
 
@@ -25,7 +26,7 @@ function color(c: string, text: string, useColor: boolean): string {
   return useColor ? `${c}${text}${ANSI.reset}` : text;
 }
 
-function formatEventLine(ev: ParsedEvent, useColor: boolean): string | undefined {
+function formatEventLine(ev: ParsedEvent, useColor: boolean, worker: string): string | undefined {
   switch (ev.kind) {
     case "thread_started":
       return color(
@@ -61,7 +62,7 @@ function formatEventLine(ev: ParsedEvent, useColor: boolean): string | undefined
         : undefined;
     case "agent_message":
       return ev.text
-        ? `${color(ANSI.green + ANSI.bold, "[codex]", useColor)} ${ev.text}`
+        ? `${color(ANSI.green + ANSI.bold, `[${worker}]`, useColor)} ${ev.text}`
         : undefined;
     case "raw":
       return ev.text ? color(ANSI.dim, ev.text, useColor) : undefined;
@@ -88,8 +89,9 @@ function resolveWatchTarget(store: RunStore, explicitJobId?: string): JobMeta | 
 export async function runWatch(
   config: AppConfig,
   explicitJobId?: string,
+  registry: DriverRegistry = createDriverRegistry(config),
 ): Promise<number> {
-  const store = new RunStore(config.runsDir);
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
   const useColor = Boolean(process.stdout.isTTY);
   const meta = resolveWatchTarget(store, explicitJobId);
 
@@ -127,7 +129,7 @@ export async function runWatch(
       offset = stat.size;
       const events = parser.push(buf.toString("utf8"));
       for (const ev of events) {
-        const line = formatEventLine(ev, useColor);
+        const line = formatEventLine(ev, useColor, meta.worker);
         if (line) console.log(line);
       }
     } finally {
@@ -139,7 +141,7 @@ export async function runWatch(
 
   const initialMeta = store.getMeta(meta.job_id) ?? meta;
   if (isTerminalStatus(initialMeta.status)) {
-    printWatchFooter(initialMeta, useColor);
+    printWatchFooter(initialMeta, useColor, registry);
     return 0;
   }
 
@@ -156,11 +158,11 @@ export async function runWatch(
       drain();
       const finalEvents = parser.flush();
       for (const ev of finalEvents) {
-        const line = formatEventLine(ev, useColor);
+        const line = formatEventLine(ev, useColor, meta.worker);
         if (line) console.log(line);
       }
       const latestMeta = store.getMeta(meta.job_id) ?? initialMeta;
-      printWatchFooter(latestMeta, useColor);
+      printWatchFooter(latestMeta, useColor, registry);
       resolve();
     };
 
@@ -193,7 +195,7 @@ export async function runWatch(
   return 0;
 }
 
-function printWatchFooter(meta: JobMeta, useColor: boolean): void {
+function printWatchFooter(meta: JobMeta, useColor: boolean, registry: DriverRegistry): void {
   const statusColor =
     meta.status === "completed"
       ? ANSI.green
@@ -208,9 +210,15 @@ function printWatchFooter(meta: JobMeta, useColor: boolean): void {
     ),
   );
   if (meta.session_id) {
-    console.log(
-      color(ANSI.cyan, `Takeover command: codex resume ${meta.session_id}`, useColor),
-    );
+    let command: string | undefined;
+    try {
+      command = registry.get(meta.worker).takeoverCommand(meta.session_id);
+    } catch {
+      // Historical jobs may refer to a driver that is no longer configured.
+    }
+    if (command) {
+      console.log(color(ANSI.cyan, `Takeover command: ${command}`, useColor));
+    }
   }
 }
 
@@ -218,7 +226,7 @@ function printWatchFooter(meta: JobMeta, useColor: boolean): void {
  * Print recent jobs table (`commandcodex list`).
  */
 export function runList(config: AppConfig, limit = 20): number {
-  const store = new RunStore(config.runsDir);
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
   const runs = store.listRuns(limit);
   if (runs.length === 0) {
     console.log(`No runs found in ${config.runsDir}`);
@@ -243,7 +251,7 @@ export async function runDoctor(
   registry: DriverRegistry,
 ): Promise<number> {
   const env = buildAugmentedEnv(process.env);
-  const store = new RunStore(config.runsDir);
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
   let storeWritable = false;
   try {
     store.ensureReady();

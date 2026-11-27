@@ -7,7 +7,7 @@ import { CodexExecDriver } from "../src/drivers/codex.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
 import { JobManager } from "../src/jobs/manager.js";
 import { RunStore } from "../src/store/run-store.js";
-import type { AppConfig } from "../src/types.js";
+import type { AppConfig, DriverCallbacks, WorkerDriver, WorkerRunRequest } from "../src/types.js";
 
 function createMockCodexScript(dir: string): string {
   const scriptPath = path.join(dir, "mock-codex.mjs");
@@ -55,6 +55,7 @@ function makeConfig(mockBin: string, runsDir: string): AppConfig {
   return {
     codexBin: mockBin,
     runsDir,
+    maxLogBytes: 10 * 1024 * 1024,
     defaultWorker: "codex",
     defaultPermissionMode: "inherit",
     extraArgs: [],
@@ -77,7 +78,7 @@ function setupManager(tmpDir: string): {
   fs.mkdirSync(repoDir, { recursive: true });
 
   const config = makeConfig(mockBin, runsDir);
-  const store = new RunStore(runsDir);
+  const store = new RunStore(runsDir, config.maxLogBytes);
   const registry = new DriverRegistry();
   registry.register(new CodexExecDriver(mockBin));
   const manager = new JobManager(config, store, registry);
@@ -96,6 +97,7 @@ test("JobManager completes fast jobs synchronously and persists artifacts", asyn
     assert.equal(brief.status, "completed");
     assert.ok(brief.session_id?.startsWith("sess-mock-"));
     assert.equal(brief.last_message, "DONE:implement feature A");
+    assert.equal(brief.logs_truncated, undefined);
     assert.ok(fs.existsSync(store.artifactPath(brief.job_id, "meta.json")));
     assert.ok(fs.existsSync(store.artifactPath(brief.job_id, "events.jsonl")));
     assert.ok(fs.existsSync(store.artifactPath(brief.job_id, "summary.json")));
@@ -106,6 +108,170 @@ test("JobManager completes fast jobs synchronously and persists artifacts", asyn
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+function setupCustomManager(
+  tmpDir: string,
+  driver: WorkerDriver,
+  maxLogBytes = 4096,
+): { manager: JobManager; store: RunStore; registry: DriverRegistry; config: AppConfig } {
+  const config = {
+    ...makeConfig("unused", path.join(tmpDir, "runs")),
+    defaultWorker: driver.name,
+    maxLogBytes,
+  };
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
+  const registry = new DriverRegistry();
+  registry.register(driver);
+  return { config, store, registry, manager: new JobManager(config, store, registry) };
+}
+
+function completingDriver(overrides: Partial<WorkerDriver> = {}): WorkerDriver {
+  return {
+    name: "custom",
+    capabilities: { resume: true, readOnly: true },
+    checkHealth: async () => ({ ok: true, worker: "custom" }),
+    takeoverCommand: (id) => `custom attach ${id}`,
+    start: (_req, cb) => {
+      queueMicrotask(() => {
+        cb.onStdoutLine('{"type":"thread.started","thread_id":"custom-session"}');
+        cb.onExit({ exitCode: 0, signal: null });
+      });
+      return { pid: undefined, cancel: () => {} };
+    },
+    ...overrides,
+  };
+}
+
+test("JobManager rejects unsupported read-only and resume capabilities before creating a job", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-capabilities-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const driver = completingDriver({ capabilities: { resume: false, readOnly: false } });
+  const start = t.mock.method(driver, "start");
+  const { manager, store } = setupCustomManager(dir, driver);
+  await assert.rejects(manager.review({ cwd: dir }), {
+    message: 'Worker "custom" does not support read-only mode',
+  });
+  await assert.rejects(manager.followup({ sessionId: "session", cwd: dir, feedback: "retry", force: true }), {
+    message: 'Worker "custom" does not support session resume',
+  });
+  await assert.rejects(manager.delegate({ cwd: dir, task: "review", permissionMode: "read-only" }), /read-only mode/);
+  assert.equal(start.mock.callCount(), 0);
+  assert.deepEqual(store.listRuns(), []);
+});
+
+test("JobManager delegates inherited review argument sanitization to the selected driver", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-sanitizer-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const requests: WorkerRunRequest[] = [];
+  const base = completingDriver();
+  const sanitize = t.mock.fn((args: string[]) => args.filter((arg) => arg !== "--custom-write"));
+  const driver = completingDriver({
+    sanitizeReadOnlyArgs: sanitize,
+    start: (req, cb) => { requests.push(req); return base.start(req, cb); },
+  });
+  const { manager, config } = setupCustomManager(dir, driver);
+  config.extraArgs = ["--custom-write", "--yolo", "--keep"];
+  await manager.review({ cwd: dir });
+  await manager.review({ cwd: dir, extraArgs: [] });
+  await manager.review({ cwd: dir, extraArgs: ["--explicit"] });
+  assert.equal(sanitize.mock.callCount(), 1);
+  assert.deepEqual(requests.map((req) => req.extraArgs), [["--yolo", "--keep"], [], ["--explicit"]]);
+  assert.ok(requests.every((req) => req.permissionMode === "read-only"));
+  assert.deepEqual(config.extraArgs, ["--custom-write", "--yolo", "--keep"]);
+});
+
+test("JobManager preserves legacy drivers without capabilities or a sanitizer", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-legacy-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const requests: WorkerRunRequest[] = [];
+  const base = completingDriver();
+  const driver = completingDriver({
+    capabilities: undefined,
+    start: (req, cb) => { requests.push(req); return base.start(req, cb); },
+  });
+  const { manager, config } = setupCustomManager(dir, driver);
+  config.extraArgs = ["--yolo", "--worker-specific"];
+  const review = await manager.review({ cwd: dir });
+  assert.equal(review.status, "completed");
+  assert.deepEqual(requests[0].extraArgs, config.extraArgs);
+  const followup = await manager.followup({ jobId: review.job_id, feedback: "again" });
+  assert.equal(followup.status, "completed");
+  assert.equal(requests[1].sessionId, "custom-session");
+});
+
+test("JobManager restores takeover commands through the registry and tolerates unavailable drivers", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-takeover-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { manager, store, registry, config } = setupCustomManager(dir, completingDriver());
+  const initial = await manager.delegate({ cwd: dir, task: "create stored session" });
+  fs.rmSync(store.artifactPath(initial.job_id, "summary.json"));
+  const restarted = new JobManager(config, new RunStore(config.runsDir), registry);
+  const restored = restarted.status(initial.job_id);
+  assert.ok("takeover_command" in restored);
+  assert.equal(restored.takeover_command, "custom attach custom-session");
+  assert.equal((await restarted.wait(initial.job_id)).takeover_command, restored.takeover_command);
+
+  const missing = new JobManager(config, store, new DriverRegistry());
+  const missingBrief = await missing.wait(initial.job_id);
+  assert.equal(missingBrief.takeover_command, undefined);
+  registry.register(completingDriver({ takeoverCommand: () => { throw new Error("unavailable"); } }));
+  assert.equal((await restarted.wait(initial.job_id)).takeover_command, undefined);
+});
+
+test("JobManager review still applies the Codex driver's read-only policy", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-codex-review-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { manager, config, repoDir } = setupManager(dir);
+  config.extraArgs = ["--yolo", "-sworkspace-write", "--skip-git-repo-check"];
+  assert.equal((await manager.review({ cwd: repoDir })).status, "completed");
+  await assert.rejects(manager.review({ cwd: repoDir, extraArgs: ["--yolo"] }), /unsafe extra_args in read-only mode/);
+});
+
+for (const stream of ["events", "stderr"] as const) {
+  test(`JobManager persists and surfaces ${stream} truncation once while continuing to parse output`, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `cc-jm-cap-${stream}-`));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    let callbacks!: DriverCallbacks;
+    const driver = completingDriver({
+      start: (_req, cb) => {
+        callbacks = cb;
+        return { pid: undefined, cancel: () => cb.onExit({ exitCode: null, signal: "SIGTERM" }) };
+      },
+    });
+    const { manager, store, config, registry } = setupCustomManager(dir, driver, 256);
+    t.after(() => manager.shutdown(50));
+    let flaggedWrites = 0;
+    const writeMeta = store.writeMeta.bind(store);
+    store.writeMeta = (meta) => { if (meta.logs_truncated) flaggedWrites++; writeMeta(meta); };
+    const initial = await manager.delegate({ cwd: dir, task: "noisy output", waitSeconds: 0 });
+    callbacks.onStdoutLine('{"type":"thread.started","thread_id":"session"}');
+    for (let i = 0; i < 5; i++) {
+      if (stream === "events") callbacks.onStdoutLine(JSON.stringify({ text: "x".repeat(1024) }));
+      else callbacks.onStderrChunk("é".repeat(1024));
+    }
+    assert.equal(flaggedWrites, 1);
+    assert.equal(store.getMeta(initial.job_id)?.logs_truncated, true);
+    const running = manager.status(initial.job_id);
+    assert.ok("logs_truncated" in running);
+    assert.equal(running.logs_truncated, true);
+    assert.equal((await manager.wait(initial.job_id, 0)).logs_truncated, true);
+
+    callbacks.onStdoutLine(JSON.stringify({ type: "item.completed", item: {
+      type: "agent_message", text: "final message after the log cap",
+    } }));
+    assert.equal(flaggedWrites, 1);
+    callbacks.onExit({ exitCode: 0, signal: null });
+    const finished = await manager.wait(initial.job_id, 5);
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.logs_truncated, true);
+    assert.equal(finished.last_message, "final message after the log cap");
+    assert.equal(store.getSummary(initial.job_id)?.logs_truncated, true);
+    const restarted = new JobManager(config, new RunStore(config.runsDir, config.maxLogBytes), registry);
+    assert.equal((await restarted.wait(initial.job_id)).logs_truncated, true);
+    fs.rmSync(store.artifactPath(initial.job_id, "summary.json"));
+    assert.equal((await restarted.wait(initial.job_id)).logs_truncated, true);
+  });
+}
 
 test("JobManager supports Auto-Async deferral, wait, concurrent write lock, and cancel", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-async-"));

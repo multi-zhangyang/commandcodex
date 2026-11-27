@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { z } from "zod";
+import type { GenericWorkerConfig } from "./drivers/generic.js";
 import type { AppConfig, PermissionMode } from "./types.js";
 
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
@@ -177,6 +179,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       env.COMMANDCODEX_RUNS_DIR?.trim() || "~/.commandcodex/runs",
       homeDir,
     ),
+    maxLogBytes: parseIntBounded(
+      env.COMMANDCODEX_MAX_LOG_BYTES,
+      10 * 1024 * 1024,
+      4096,
+      500 * 1024 * 1024,
+    ),
+    workersFile: expandHome(
+      env.COMMANDCODEX_WORKERS_FILE?.trim() || "~/.commandcodex/workers.json",
+      homeDir,
+    ),
+    workersJson: env.COMMANDCODEX_WORKERS_JSON,
     defaultWorker: env.COMMANDCODEX_DEFAULT_WORKER?.trim() || "codex",
     defaultPermissionMode: parsePermissionMode(
       env.COMMANDCODEX_PERMISSION_MODE?.trim(),
@@ -198,4 +211,42 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ),
     defaultModel: env.COMMANDCODEX_DEFAULT_MODEL?.trim() || undefined,
   };
+}
+
+const genericWorkerConfigsSchema = z.array(z.object({
+  name: z.string().trim().min(1),
+  command: z.string().trim().min(1),
+  args: z.array(z.string()).optional(),
+  readOnlyArgs: z.array(z.string()).optional(),
+  resumeArgs: z.array(z.string()).optional(),
+  versionArgs: z.array(z.string()).optional(),
+  takeoverTemplate: z.string().optional(),
+}));
+
+/** Load file workers followed by inline workers; reject invalid configuration safely. */
+export function loadGenericWorkerConfigs(config: AppConfig): GenericWorkerConfig[] {
+  try {
+    const workers: GenericWorkerConfig[] = [];
+    if (config.workersFile) {
+      let raw: string | undefined;
+      try {
+        raw = fs.readFileSync(expandHome(config.workersFile), "utf8");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      if (raw !== undefined) {
+        workers.push(...genericWorkerConfigsSchema.parse(JSON.parse(raw)));
+      }
+    }
+    if (config.workersJson?.trim()) {
+      workers.push(...genericWorkerConfigsSchema.parse(JSON.parse(config.workersJson)));
+    }
+    return workers;
+  } catch (err) {
+    console.error(
+      "[commandcodex] Failed to load generic workers:",
+      err instanceof Error ? err.message : String(err),
+    );
+    return [];
+  }
 }

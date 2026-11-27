@@ -1,8 +1,14 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { buildAugmentedEnv, resolveBinary } from "../config.js";
+import {
+  createBoundedLineReader,
+  forceKillProcessGroup,
+  killProcessGroup,
+} from "./process-group.js";
 import type {
   DriverCallbacks,
+  DriverCapabilities,
   DriverHealth,
   PermissionMode,
   WorkerDriver,
@@ -178,54 +184,18 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
 }
 
 /**
- * Send SIGKILL immediately to the child process group (fallback to single pid).
- */
-export function forceKillProcessGroup(pid: number | undefined): void {
-  if (!pid || pid <= 0) return;
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // Process already gone.
-    }
-  }
-}
-
-/**
- * Terminate a child process group cleanly (SIGTERM -> graceMs SIGKILL fallback).
- */
-export function killProcessGroup(
-  pid: number | undefined,
-  graceMs = 3000,
-): NodeJS.Timeout | undefined {
-  if (!pid || pid <= 0) return undefined;
-  try {
-    process.kill(-pid, "SIGTERM");
-  } catch {
-    try {
-      process.kill(pid, "SIGTERM");
-    } catch {
-      return undefined;
-    }
-  }
-
-  const timer = setTimeout(() => {
-    forceKillProcessGroup(pid);
-  }, Math.max(50, graceMs));
-  timer.unref();
-  return timer;
-}
-
-/**
  * Thin Codex CLI adapter adhering to the minimal stable surface:
  * `codex exec --json -` and `codex exec resume --json <sessionId> -`.
  */
 export class CodexExecDriver implements WorkerDriver {
   readonly name = "codex";
+  readonly capabilities: DriverCapabilities = { resume: true, readOnly: true };
 
   constructor(private readonly codexBin: string) {}
+
+  sanitizeReadOnlyArgs(args: string[]): string[] {
+    return filterReadOnlySafeArgs(args);
+  }
 
   start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle {
     const env = buildAugmentedEnv(req.env ?? process.env);
@@ -241,7 +211,9 @@ export class CodexExecDriver implements WorkerDriver {
 
     callbacks.onSpawned?.(child.pid);
 
-    let stdoutBuf = "";
+    const stdout = createBoundedLineReader((line) => {
+      if (line.trim().length > 0) callbacks.onStdoutLine(line);
+    });
     let exited = false;
 
     const finish = (
@@ -251,26 +223,11 @@ export class CodexExecDriver implements WorkerDriver {
     ): void => {
       if (exited) return;
       exited = true;
-      if (stdoutBuf.trim().length > 0) {
-        callbacks.onStdoutLine(stdoutBuf.replace(/\r$/, ""));
-        stdoutBuf = "";
-      }
+      stdout.flush();
       callbacks.onExit({ exitCode, signal, error });
     };
 
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdoutBuf += chunk;
-      let nl = stdoutBuf.indexOf("\n");
-      while (nl !== -1) {
-        const line = stdoutBuf.slice(0, nl).replace(/\r$/, "");
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (line.trim().length > 0) {
-          callbacks.onStdoutLine(line);
-        }
-        nl = stdoutBuf.indexOf("\n");
-      }
-    });
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
