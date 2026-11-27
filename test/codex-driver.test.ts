@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { buildCodexArgs, filterReadOnlySafeArgs } from "../src/drivers/codex.js";
 import type { WorkerRunRequest } from "../src/types.js";
@@ -6,8 +9,8 @@ import type { WorkerRunRequest } from "../src/types.js";
 function makeReq(overrides: Partial<WorkerRunRequest> = {}): WorkerRunRequest {
   return {
     jobId: "job-1",
-    kind: "delegate",
-    cwd: "/tmp/repo",
+    kind: "send",
+    cwd: "/tmp/non-existent-codex-test-repo",
     prompt: "fix bug",
     permissionMode: "inherit",
     extraArgs: [],
@@ -69,10 +72,11 @@ test("buildCodexArgs handles read-only, bypass, model, and extra_args", () => {
   assertNoForbiddenFlags(bypass);
 });
 
-test("buildCodexArgs emits valid resume args for followup", () => {
+test("buildCodexArgs emits valid resume args when resume=true", () => {
   const args = buildCodexArgs(
     makeReq({
-      kind: "followup",
+      kind: "send",
+      resume: true,
       sessionId: "0199a213-81c0-7800-8aa1-bbab2a035a53",
       permissionMode: "read-only",
       extraArgs: ["-c", "foo=true"],
@@ -94,11 +98,24 @@ test("buildCodexArgs emits valid resume args for followup", () => {
   assertNoForbiddenFlags(args);
 });
 
-test("buildCodexArgs throws if followup lacks sessionId", () => {
+test("buildCodexArgs throws if resume lacks sessionId", () => {
   assert.throws(
-    () => buildCodexArgs(makeReq({ kind: "followup", sessionId: undefined })),
+    () => buildCodexArgs(makeReq({ kind: "send", resume: true, sessionId: undefined })),
     /sessionId/i,
   );
+});
+
+test("buildCodexArgs auto-adds --skip-git-repo-check only for existing non-git directories", (t) => {
+  const nonGitDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-nongit-"));
+  t.after(() => fs.rmSync(nonGitDir, { recursive: true, force: true }));
+  const args = buildCodexArgs(makeReq({ cwd: nonGitDir }));
+  assert.deepEqual(args, ["exec", "--json", "--skip-git-repo-check", "-"]);
+
+  // Does not duplicate if caller already passed --skip-git-repo-check.
+  const deduped = buildCodexArgs(
+    makeReq({ cwd: nonGitDir, extraArgs: ["--skip-git-repo-check"] }),
+  );
+  assert.deepEqual(deduped, ["exec", "--json", "--skip-git-repo-check", "-"]);
 });
 
 test("buildCodexArgs rejects unsafe extraArgs in read-only mode and filterReadOnlySafeArgs strips them", () => {

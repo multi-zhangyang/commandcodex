@@ -104,3 +104,22 @@ test("JsonlStreamParser tolerates malformed lines and unknown future schemas", (
   assert.equal(malformedCmdEvents.length, 1);
   assert.equal(malformedCmdEvents[0].kind, "command");
 });
+
+test("JsonlStreamParser records completed commands once without item.started duplicates", () => {
+  const parser = new JsonlStreamParser();
+  parser.push(
+    [
+      JSON.stringify({
+        type: "item.started",
+        item: { id: "c1", type: "command_execution", command: "npm test" },
+      }),
+      JSON.stringify({
+        type: "item.completed",
+        item: { id: "c1", type: "command_execution", command: "npm test", exit_code: 0 },
+      }),
+    ].join("\n") + "\n",
+  );
+  const snap = parser.getSnapshot();
+  assert.deepEqual(snap.commandsRun, ["npm test (exit 0)"]);
+  assert.equal(snap.recentActivity.length, 2);
+});

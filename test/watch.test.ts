@@ -21,9 +21,9 @@ for (const configured of [true, false]) {
     const store = new RunStore(dir, config.maxLogBytes);
     const now = new Date().toISOString();
     const meta: JobMeta = {
-      job_id: "watch-job", worker: "custom", kind: "delegate", cwd: dir,
+      job_id: "watch-job", worker: "custom", kind: "send", cwd: dir,
       status: "completed", permission_mode: "inherit", session_id: "custom-session",
-      rework_round: 0, max_rework_rounds: 3, read_only: false, created_at: now, updated_at: now,
+      turn_number: 1, read_only: false, created_at: now, updated_at: now,
     };
     store.createRun(meta, "test");
     store.appendEventLine(meta.job_id, JSON.stringify({

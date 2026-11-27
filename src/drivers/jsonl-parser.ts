@@ -263,14 +263,22 @@ export class JsonlStreamParser {
         (Array.isArray(item.cmd) ? item.cmd.map(safeToString).join(" ") : undefined) ??
         asString(item.aggregated_output);
       const exitCode = asNumber(item.exit_code);
-      if (command && (eventType === "item.completed" || eventType === "item.started" || !eventType.startsWith("item.updated"))) {
+      if (command) {
         const compactCmd = command.replace(/\s+/g, " ").trim();
         const clippedCmd =
           compactCmd.length > 180 ? `${compactCmd.slice(0, 177)}...` : compactCmd;
         const label =
           exitCode !== undefined ? `${clippedCmd} (exit ${exitCode})` : clippedCmd;
-        pushUniqueBounded(this.commandsRun, label, MAX_COMMANDS);
-        pushBounded(this.recentActivity, `cmd: ${label.slice(0, 140)}`, MAX_ACTIVITY);
+        const isCompleted =
+          eventType === "item.completed" ||
+          exitCode !== undefined ||
+          (!eventType.startsWith("item.started") && !eventType.startsWith("item.updated"));
+        if (isCompleted) {
+          pushUniqueBounded(this.commandsRun, label, MAX_COMMANDS);
+        }
+        if (isCompleted || eventType === "item.started") {
+          pushBounded(this.recentActivity, `cmd: ${label.slice(0, 140)}`, MAX_ACTIVITY);
+        }
       }
       return {
         kind: "command",

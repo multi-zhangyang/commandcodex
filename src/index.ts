@@ -1,18 +1,20 @@
 #!/usr/bin/env node
 import { loadConfig } from "./config.js";
-import { runDoctor, runList, runWatch } from "./cli/watch.js";
+import { runDoctor, runList, runSessions, runWatch } from "./cli/watch.js";
 import { createDriverRegistry } from "./drivers/registry.js";
 import { JobManager } from "./jobs/manager.js";
 import { runMcpStdioServer } from "./mcp/server.js";
+import { BindingStore } from "./store/binding-store.js";
 import { RunStore } from "./store/run-store.js";
 
 function printHelp(): void {
-  console.error(`commandcodex — Antigravity supervisor MCP & live spectator CLI
+  console.error(`commandcodex — Antigravity 1:1 paired CLI supervisor & live spectator
 
 Usage:
   commandcodex [mcp]             Start the MCP stdio server (default)
   commandcodex watch [job_id]    Stream live events for the latest or given job
-  commandcodex list [limit]      List recent worker jobs
+  commandcodex list [limit]      List recent worker turns
+  commandcodex sessions          List 1:1 Antigravity conversation <-> worker session bindings
   commandcodex doctor            Inspect Node, Codex CLI, agy CLI, and RunStore health
   commandcodex --help            Show this help message
 `);
@@ -32,7 +34,8 @@ async function main(): Promise<void> {
 
   if (cmd === "mcp") {
     const store = new RunStore(config.runsDir, config.maxLogBytes);
-    const jobManager = new JobManager(config, store, registry);
+    const bindingStore = new BindingStore(config.bindingsFile);
+    const jobManager = new JobManager(config, store, bindingStore, registry);
     await runMcpStdioServer(jobManager);
     return;
   }
@@ -49,6 +52,12 @@ async function main(): Promise<void> {
       config,
       Number.isFinite(limit) && limit > 0 ? limit : 20,
     );
+    process.exitCode = code;
+    return;
+  }
+
+  if (cmd === "sessions") {
+    const code = runSessions(config);
     process.exitCode = code;
     return;
   }

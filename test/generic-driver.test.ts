@@ -27,7 +27,7 @@ function nodeDriver(overrides: Partial<GenericWorkerConfig> = {}): GenericExecDr
 
 function request(overrides: Partial<WorkerRunRequest> = {}): WorkerRunRequest {
   return {
-    jobId: "generic-test", kind: "delegate", cwd: os.tmpdir(), prompt: "test prompt",
+    jobId: "generic-test", kind: "send", cwd: os.tmpdir(), prompt: "test prompt",
     permissionMode: "inherit", extraArgs: [], ...overrides,
   };
 }
@@ -94,14 +94,14 @@ test("GenericExecDriver appends read-only and resume arguments only for their re
   assert.deepEqual(JSON.parse(review.lines[0]).args, ["base argument", "--read-only"]);
   const sessionId = "session $& ; ' quoted";
   const resumed = await runDriver(driver, request({
-    kind: "followup", permissionMode: "read-only", sessionId,
+    kind: "send", resume: true, permissionMode: "read-only", sessionId,
     extraArgs: ["--extra", "literal value"], model: "ignored-generic-model",
   }));
   assert.deepEqual(JSON.parse(resumed.lines[0]).args, [
     "base argument", "--read-only", "resume", sessionId, `id=${sessionId}/${sessionId}`,
     "--extra", "literal value",
   ]);
-  assert.throws(() => driver.start(request({ kind: "followup" }), {
+  assert.throws(() => driver.start(request({ kind: "send", resume: true }), {
     onStdoutLine() {}, onStderrChunk() {}, onExit() {},
   }), /sessionId/);
 });

@@ -168,7 +168,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   );
   const defaultWaitSeconds = parseIntBounded(
     env.COMMANDCODEX_DEFAULT_WAIT_SECONDS,
-    35,
+    45,
     0,
     maxWaitSeconds,
   );
@@ -177,6 +177,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     codexBin: expandHome(env.COMMANDCODEX_CODEX_BIN?.trim() || "codex", homeDir),
     runsDir: expandHome(
       env.COMMANDCODEX_RUNS_DIR?.trim() || "~/.commandcodex/runs",
+      homeDir,
+    ),
+    bindingsFile: expandHome(
+      env.COMMANDCODEX_BINDINGS_FILE?.trim() || "~/.commandcodex/bindings.json",
       homeDir,
     ),
     maxLogBytes: parseIntBounded(
@@ -202,12 +206,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       900,
       10,
       7200,
-    ),
-    defaultMaxRework: parseIntBounded(
-      env.COMMANDCODEX_DEFAULT_MAX_REWORK,
-      3,
-      1,
-      20,
     ),
     defaultModel: env.COMMANDCODEX_DEFAULT_MODEL?.trim() || undefined,
   };

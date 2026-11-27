@@ -19,7 +19,7 @@ process.stdin.on("end", () => {
   console.log(JSON.stringify({ type: "thread.started", thread_id: sessionId }));
   console.log(JSON.stringify({
     type: "item.completed",
-    item: { id: "a1", type: "agent_message", text: (isResume ? "FOLLOWUP:" : "EXEC:") + input.trim() }
+    item: { id: "a1", type: "agent_message", text: (isResume ? "RESUMED:" : "NEW:") + input.trim() }
   }));
   console.log(JSON.stringify({
     type: "turn.completed",
@@ -31,10 +31,11 @@ process.stdin.on("end", () => {
   return scriptPath;
 }
 
-test("MCP Stdio server exposes 7 worker tools and executes delegate/followup/status/inspect end-to-end", async () => {
+test("MCP Stdio server exposes 7 paired tools and runs 1:1 send/review/session/status/inspect end-to-end", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-mcp-e2e-"));
   const mockBin = createMockCodex(tmpDir);
   const runsDir = path.join(tmpDir, "runs");
+  const bindingsFile = path.join(tmpDir, "bindings.json");
   const repoDir = path.join(tmpDir, "repo");
   fs.mkdirSync(repoDir, { recursive: true });
 
@@ -46,13 +47,19 @@ test("MCP Stdio server exposes 7 worker tools and executes delegate/followup/sta
       ...process.env,
       COMMANDCODEX_CODEX_BIN: mockBin,
       COMMANDCODEX_RUNS_DIR: runsDir,
+      COMMANDCODEX_BINDINGS_FILE: bindingsFile,
       COMMANDCODEX_WORKERS_FILE: path.join(tmpDir, "missing-workers.json"),
       COMMANDCODEX_WORKERS_JSON: "",
     },
     stderr: "pipe",
   });
 
-  const client = new Client({ name: "commandcodex-test-client", version: "0.1.0" });
+  const client = new Client({ name: "commandcodex-test-client", version: "0.3.0" });
+  const call = async (name: string, args: Record<string, unknown>) => {
+    const res = await client.callTool({ name, arguments: args });
+    const body = JSON.parse((res.content as Array<{ text: string }>)[0].text);
+    return { res, body };
+  };
 
   try {
     await client.connect(transport);
@@ -61,61 +68,67 @@ test("MCP Stdio server exposes 7 worker tools and executes delegate/followup/sta
     const names = listed.tools.map((t) => t.name).sort();
     assert.deepEqual(names, [
       "worker_cancel",
-      "worker_delegate",
-      "worker_followup",
       "worker_inspect",
       "worker_review",
+      "worker_send",
+      "worker_session",
       "worker_status",
       "worker_wait",
     ]);
 
-    const delegateRes = await client.callTool({
-      name: "worker_delegate",
-      arguments: {
-        task: "hello from mcp",
-        cwd: repoDir,
-        wait_seconds: 10,
-      },
+    const { body: turn1 } = await call("worker_send", {
+      conversation_id: "conv-e2e",
+      message: "hello from mcp",
+      cwd: repoDir,
+      wait_seconds: 10,
     });
-    const delegateText = (delegateRes.content as Array<{ text: string }>)[0].text;
-    const delegateJson = JSON.parse(delegateText);
-    assert.equal(delegateJson.status, "completed");
-    assert.equal(delegateJson.session_id, "sess-e2e-1");
-    assert.equal(delegateJson.last_message, "EXEC:hello from mcp");
+    assert.equal(turn1.status, "completed");
+    assert.equal(turn1.session_id, "sess-e2e-1");
+    assert.equal(turn1.turn_number, 1);
+    assert.equal(turn1.resumed_session, false);
+    assert.equal(turn1.last_message, "NEW:hello from mcp");
 
-    const followupRes = await client.callTool({
-      name: "worker_followup",
-      arguments: {
-        job_id: delegateJson.job_id,
-        feedback: "tighten edge cases",
-      },
+    // Second worker_send on same conversation_id auto-resumes!
+    const { body: turn2 } = await call("worker_send", {
+      conversation_id: "conv-e2e",
+      message: "tighten edge cases",
+      cwd: repoDir,
     });
-    const followupText = (followupRes.content as Array<{ text: string }>)[0].text;
-    const followupJson = JSON.parse(followupText);
-    assert.equal(followupJson.status, "completed");
-    assert.equal(followupJson.rework_round, 1);
-    assert.equal(followupJson.last_message, "FOLLOWUP:tighten edge cases");
+    assert.equal(turn2.status, "completed");
+    assert.equal(turn2.turn_number, 2);
+    assert.equal(turn2.resumed_session, true);
+    assert.equal(turn2.session_id, "sess-e2e-1");
+    assert.equal(turn2.last_message, "RESUMED:tighten edge cases");
 
-    const statusRes = await client.callTool({
-      name: "worker_status",
-      arguments: { limit: 5 },
+    // worker_review reuses the paired session by default.
+    const { body: pairedReview } = await call("worker_review", {
+      conversation_id: "conv-e2e",
+      cwd: repoDir,
     });
-    const statusJson = JSON.parse(
-      (statusRes.content as Array<{ text: string }>)[0].text,
-    );
-    assert.equal(statusJson.jobs.length, 2);
+    assert.equal(pairedReview.status, "completed");
+    assert.equal(pairedReview.resumed_session, true);
+    assert.equal(pairedReview.session_id, "sess-e2e-1");
 
-    const inspectRes = await client.callTool({
-      name: "worker_inspect",
-      arguments: {
-        job_id: delegateJson.job_id,
-        section: "last_message",
-      },
+    // worker_session get & worker_status reflect binding + 3 jobs.
+    const { body: sessInfo } = await call("worker_session", {
+      action: "get",
+      conversation_id: "conv-e2e",
     });
-    const inspectJson = JSON.parse(
-      (inspectRes.content as Array<{ text: string }>)[0].text,
-    );
-    assert.equal(inspectJson.content, "EXEC:hello from mcp");
+    assert.equal(sessInfo.bound, true);
+    assert.equal(sessInfo.binding.session_id, "sess-e2e-1");
+
+    const { body: statusJson } = await call("worker_status", {
+      conversation_id: "conv-e2e",
+      limit: 5,
+    });
+    assert.equal(statusJson.binding.session_id, "sess-e2e-1");
+    assert.equal(statusJson.jobs.length, 3);
+
+    const { body: inspectJson } = await call("worker_inspect", {
+      job_id: turn1.job_id,
+      section: "last_message",
+    });
+    assert.equal(inspectJson.content, "NEW:hello from mcp");
   } finally {
     await client.close().catch(() => {});
     await transport.close().catch(() => {});
@@ -153,6 +166,7 @@ process.stdin.on("end", () => {
       ...process.env,
       COMMANDCODEX_CODEX_BIN: createMockCodex(tmpDir),
       COMMANDCODEX_RUNS_DIR: path.join(tmpDir, "runs"),
+      COMMANDCODEX_BINDINGS_FILE: path.join(tmpDir, "bindings.json"),
       COMMANDCODEX_DEFAULT_WORKER: "generic",
       COMMANDCODEX_MAX_LOG_BYTES: "4096",
       COMMANDCODEX_WORKERS_FILE: workersFile,
@@ -166,7 +180,7 @@ process.stdin.on("end", () => {
   });
   let diagnostics = "";
   transport.stderr?.on("data", (chunk: Buffer) => { diagnostics += chunk.toString(); });
-  const client = new Client({ name: "commandcodex-generic-test", version: "0.1.0" });
+  const client = new Client({ name: "commandcodex-generic-test", version: "0.3.0" });
   const call = async (name: string, args: Record<string, unknown>) => {
     const result = await client.callTool({ name, arguments: args });
     const body = JSON.parse((result.content as Array<{ text: string }>)[0].text);
@@ -174,39 +188,57 @@ process.stdin.on("end", () => {
   };
   try {
     await client.connect(transport);
-    const { body: delegated } = await call("worker_delegate", {
-      task: "hello generic", cwd: tmpDir, wait_seconds: 5, model: "no-invented-flags",
+    const { body: sent1 } = await call("worker_send", {
+      conversation_id: "conv-gen",
+      message: "hello generic",
+      cwd: tmpDir,
+      wait_seconds: 5,
+      model: "no-invented-flags",
       extra_args: ["--literal", "$(never-run)"],
     });
-    assert.equal(delegated.status, "completed");
-    assert.equal(delegated.worker, "generic");
-    assert.equal(delegated.logs_truncated, true);
-    assert.equal(delegated.takeover_command, "generic attach generic-session");
-    assert.deepEqual(JSON.parse(delegated.last_message), {
+    assert.equal(sent1.status, "completed");
+    assert.equal(sent1.worker, "generic");
+    assert.equal(sent1.logs_truncated, true);
+    assert.equal(sent1.takeover_command, "generic attach generic-session");
+    assert.deepEqual(JSON.parse(sent1.last_message), {
       prompt: "hello generic", args: ["--base", "--literal", "$(never-run)"],
     });
-    const { body: resumed } = await call("worker_followup", {
-      job_id: delegated.job_id, feedback: "follow up", wait_seconds: 5,
+
+    const { body: sent2 } = await call("worker_send", {
+      conversation_id: "conv-gen",
+      message: "follow up",
+      cwd: tmpDir,
+      wait_seconds: 5,
     });
-    assert.equal(resumed.status, "completed");
-    assert.deepEqual(JSON.parse(resumed.last_message).args, ["--base", "--resume", "generic-session"]);
-    const { body: review } = await call("worker_review", { cwd: tmpDir, wait_seconds: 5 });
+    assert.equal(sent2.status, "completed");
+    assert.equal(sent2.resumed_session, true);
+    assert.deepEqual(JSON.parse(sent2.last_message).args, ["--base", "--resume", "generic-session"]);
+
+    const { body: review } = await call("worker_review", {
+      conversation_id: "conv-gen",
+      cwd: tmpDir,
+      fresh_session: true,
+      wait_seconds: 5,
+    });
     assert.equal(review.status, "completed");
     assert.deepEqual(JSON.parse(review.last_message).args, ["--base", "--read-only"]);
 
-    const unsupportedReview = await call("worker_review", { cwd: tmpDir, worker: "bare" });
+    const unsupportedReview = await call("worker_review", {
+      cwd: tmpDir,
+      worker: "bare",
+      fresh_session: true,
+    });
     assert.equal(unsupportedReview.result.isError, true);
     assert.equal(unsupportedReview.body.error, 'Worker "bare" does not support read-only mode');
-    const unsupportedResume = await call("worker_followup", {
-      cwd: tmpDir, worker: "bare", session_id: "session", feedback: "retry",
-    });
-    assert.equal(unsupportedResume.result.isError, true);
-    assert.equal(unsupportedResume.body.error, 'Worker "bare" does not support session resume');
 
-    const { body: inspected } = await call("worker_inspect", { job_id: delegated.job_id, section: "stderr" });
+    const { body: inspected } = await call("worker_inspect", { job_id: sent1.job_id, section: "stderr" });
     assert.match(inspected.content, /log truncated at 4096 bytes/);
-    const { body: codex } = await call("worker_delegate", {
-      task: "built-in still works", cwd: tmpDir, worker: "codex", wait_seconds: 5,
+    const { body: codex } = await call("worker_send", {
+      conversation_id: "conv-codex",
+      message: "built-in still works",
+      cwd: tmpDir,
+      worker: "codex",
+      wait_seconds: 5,
     });
     assert.equal(codex.status, "completed");
     assert.equal(codex.worker, "codex");

@@ -7,7 +7,7 @@ export type JobStatus =
   | "cancelled"
   | "timed_out";
 
-export type JobKind = "delegate" | "followup" | "review";
+export type JobKind = "send" | "review";
 
 export type ReviewMode = "adversarial" | "standard";
 
@@ -59,6 +59,19 @@ export interface GitEvidence {
   error?: string;
 }
 
+export interface SessionBinding {
+  conversation_id: string;
+  worker: string;
+  session_id: string;
+  cwd: string;
+  turn_count: number;
+  last_job_id: string;
+  last_git_fingerprint?: string;
+  last_git_files?: string[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface JobMeta {
   job_id: string;
   worker: string;
@@ -67,10 +80,10 @@ export interface JobMeta {
   status: JobStatus;
   permission_mode: PermissionMode;
   model?: string;
+  conversation_id?: string;
   session_id?: string;
   parent_job_id?: string;
-  rework_round: number;
-  max_rework_rounds: number;
+  turn_number: number;
   read_only: boolean;
   created_at: string;
   updated_at: string;
@@ -90,10 +103,11 @@ export interface JobBrief {
   kind: JobKind;
   status: JobStatus;
   cwd: string;
+  conversation_id?: string;
   session_id?: string;
   parent_job_id?: string;
-  rework_round: number;
-  max_rework_rounds: number;
+  turn_number: number;
+  resumed_session?: boolean;
   duration_ms: number;
   exit_code?: number | null;
   usage?: TokenUsage;
@@ -108,18 +122,13 @@ export interface JobBrief {
   takeover_command?: string;
   watch_command: string;
   artifacts_dir: string;
-  circuit_breaker?: {
-    triggered: boolean;
-    rework_round: number;
-    max_rework_rounds: number;
-    hint: string;
-  };
   hint?: string;
 }
 
 export interface WorkerRunRequest {
   jobId: string;
   kind: JobKind;
+  resume?: boolean;
   cwd: string;
   prompt: string;
   sessionId?: string;
@@ -173,6 +182,7 @@ export interface WorkerDriver {
 export interface AppConfig {
   codexBin: string;
   runsDir: string;
+  bindingsFile: string;
   maxLogBytes: number;
   workersFile?: string;
   workersJson?: string;
@@ -182,6 +192,5 @@ export interface AppConfig {
   defaultWaitSeconds: number;
   maxWaitSeconds: number;
   defaultTimeoutSeconds: number;
-  defaultMaxRework: number;
   defaultModel?: string;
 }

@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import { promisify } from "node:util";
 import type { GitEvidence } from "../types.js";
 
@@ -104,5 +105,43 @@ export async function collectFullDiff(
   return {
     content: combined.slice(0, maxChars),
     truncated: true,
+  };
+}
+
+export interface GitFingerprint {
+  fingerprint: string;
+  files: string[];
+  head?: string;
+}
+
+/**
+ * Compute a lightweight fingerprint of HEAD + working-tree status to detect workspace drift
+ * between paired worker turns. Returns undefined outside a git repository.
+ */
+export async function collectGitFingerprint(
+  cwd: string,
+): Promise<GitFingerprint | undefined> {
+  const probe = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
+  if (!probe.ok || probe.stdout.trim() !== "true") {
+    return undefined;
+  }
+
+  const [headRes, statusRes] = await Promise.all([
+    runGit(cwd, ["rev-parse", "--short", "HEAD"]),
+    runGit(cwd, ["status", "--porcelain"]),
+  ]);
+
+  const head = headRes.ok ? headRes.stdout.trim() : "unborn";
+  const porcelain = statusRes.ok ? statusRes.stdout : "";
+  const fingerprint = crypto
+    .createHash("sha256")
+    .update(`${head}\n${porcelain}`)
+    .digest("hex")
+    .slice(0, 16);
+
+  return {
+    fingerprint,
+    files: parseStatusFiles(porcelain),
+    head,
   };
 }

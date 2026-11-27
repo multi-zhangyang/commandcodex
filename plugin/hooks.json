@@ -1,0 +1,16 @@
+{
+  "commandcodex-conversation-bind": {
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool|worker_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/inject-conversation.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -35,22 +35,34 @@ const permissionModeSchema = z
   );
 
 /**
- * Create and configure the commandcodex MCP server with 7 generic supervisor tools.
+ * Create and configure the commandcodex MCP server with 7 1:1 paired-copilot tools.
  * IMPORTANT: Never log to process.stdout; stdio transport owns stdout exclusively.
  */
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "0.1.0",
+    version: "0.3.0",
   });
 
   server.tool(
-    "worker_delegate",
-    "Delegate a bounded coding, refactoring, or debugging task to a CLI worker (default: codex). " +
-      "Runs synchronously up to wait_seconds (default 35s) and seamlessly defers to a background job if still running.",
+    "worker_send",
+    "Send a message or task to the 1:1 paired CLI worker (default: codex) for this Antigravity conversation. " +
+      "Automatically starts and binds a fresh worker session on the first turn, and automatically resumes that same bound session on every subsequent turn (including after `agy -c` / `agy -r`). " +
+      "Runs synchronously up to wait_seconds (default 45s) and defers cleanly to background status if still working.",
     {
-      task: z.string().min(1).describe("Clear, self-contained work order for the worker."),
+      message: z
+        .string()
+        .min(1)
+        .describe("Clear instruction, architecture guidance, or review feedback for the paired worker."),
       cwd: z.string().min(1).describe("Target repository or working directory path."),
+      conversation_id: z
+        .string()
+        .optional()
+        .describe("Current Antigravity conversation ID (auto-injected by PreToolUse hook; pass explicitly if available)."),
+      new_session: z
+        .boolean()
+        .optional()
+        .describe("Set true ONLY to discard the current paired binding and start a brand new worker session."),
       worker: z.string().optional().describe("Worker driver name (default: 'codex')."),
       model: z.string().optional().describe("Optional model override."),
       permission_mode: permissionModeSchema,
@@ -63,91 +75,27 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .min(0)
         .max(55)
         .optional()
-        .describe("Max seconds to wait before returning a running job_id (default 35, max 55)."),
+        .describe("Max seconds to wait before returning running status (default 45, max 55)."),
       timeout_seconds: z
         .number()
         .min(10)
         .max(7200)
         .optional()
         .describe("Hard execution timeout in seconds (default 900)."),
-      max_rework_rounds: z
-        .number()
-        .int()
-        .min(1)
-        .max(20)
-        .optional()
-        .describe("Circuit-breaker limit for subsequent followup rework rounds (default 3)."),
-      allow_concurrent: z
-        .boolean()
-        .optional()
-        .describe("Override the per-cwd write lock if another write job is already active."),
     },
     async (args) => {
       try {
-        const brief = await jobManager.delegate({
-          task: args.task,
+        const brief = await jobManager.send({
+          message: args.message,
           cwd: args.cwd,
+          conversationId: args.conversation_id,
+          newSession: args.new_session,
           worker: args.worker,
           model: args.model,
           permissionMode: args.permission_mode,
           extraArgs: args.extra_args,
           waitSeconds: args.wait_seconds,
           timeoutSeconds: args.timeout_seconds,
-          maxReworkRounds: args.max_rework_rounds,
-          allowConcurrent: args.allow_concurrent,
-        });
-        return okResult(brief);
-      } catch (err) {
-        return errResult(err);
-      }
-    },
-  );
-
-  server.tool(
-    "worker_followup",
-    "Resume an existing worker session (by job_id or session_id) to request rework, fixes, or follow-up changes. " +
-      "Enforces the rework circuit breaker unless force=true.",
-    {
-      feedback: z
-        .string()
-        .min(1)
-        .describe("Concrete critique, failing test output, or next instruction for the worker."),
-      job_id: z.string().optional().describe("Previous job_id to resume from."),
-      session_id: z.string().optional().describe("Worker session_id to resume directly."),
-      cwd: z.string().optional().describe("Working directory override (defaults to parent job cwd)."),
-      worker: z.string().optional().describe("Worker driver name override."),
-      model: z.string().optional().describe("Optional model override."),
-      permission_mode: permissionModeSchema,
-      extra_args: z.array(z.string()).optional().describe("Optional pass-through CLI flags."),
-      wait_seconds: z
-        .number()
-        .min(0)
-        .max(55)
-        .optional()
-        .describe("Max seconds to wait before returning running status (default 35, max 55)."),
-      force: z
-        .boolean()
-        .optional()
-        .describe("Bypass the rework circuit breaker when explicitly approved."),
-      allow_concurrent: z
-        .boolean()
-        .optional()
-        .describe("Override the per-cwd write lock."),
-    },
-    async (args) => {
-      try {
-        const brief = await jobManager.followup({
-          feedback: args.feedback,
-          jobId: args.job_id,
-          sessionId: args.session_id,
-          cwd: args.cwd,
-          worker: args.worker,
-          model: args.model,
-          permissionMode: args.permission_mode,
-          extraArgs: args.extra_args,
-          waitSeconds: args.wait_seconds,
-          force: args.force,
-          allowConcurrent: args.allow_concurrent,
         });
         return okResult(brief);
       } catch (err) {
@@ -158,9 +106,18 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_review",
-    "Run a read-only code review (default: skeptical adversarial review) on a directory using a worker CLI.",
+    "Run a read-only code review (default: skeptical adversarial review). " +
+      "By default, reuses this conversation's bound paired session so the worker doesn't waste tokens re-reading the entire codebase; set fresh_session=true for a cold blind review.",
     {
       cwd: z.string().min(1).describe("Target repository directory to review."),
+      conversation_id: z
+        .string()
+        .optional()
+        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
+      fresh_session: z
+        .boolean()
+        .optional()
+        .describe("Set true to run an isolated cold review without reusing or altering the paired session."),
       mode: z
         .enum(["adversarial", "standard"])
         .optional()
@@ -181,12 +138,14 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .min(0)
         .max(55)
         .optional()
-        .describe("Max seconds to wait before deferring (default 35, max 55)."),
+        .describe("Max seconds to wait before deferring (default 45, max 55)."),
     },
     async (args) => {
       try {
         const brief = await jobManager.review({
           cwd: args.cwd,
+          conversationId: args.conversation_id,
+          freshSession: args.fresh_session,
           mode: args.mode,
           scopeHint: args.scope_hint,
           focus: args.focus,
@@ -203,10 +162,54 @@ export function createMcpServer(jobManager: JobManager): McpServer {
   );
 
   server.tool(
-    "worker_wait",
-    "Wait for a running background job to finish (up to wait_seconds, default 45s).",
+    "worker_session",
+    "Inspect, reset, or manually bind the 1:1 Antigravity conversation <-> worker session mapping.",
     {
-      job_id: z.string().min(1).describe("The job_id returned by an earlier deferred call."),
+      action: z
+        .enum(["get", "reset", "bind", "list"])
+        .describe("'get' current binding, 'reset' to unbind and start fresh next turn, 'bind' an existing session_id, or 'list' all bindings."),
+      conversation_id: z
+        .string()
+        .optional()
+        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
+      session_id: z
+        .string()
+        .optional()
+        .describe("Existing worker session_id to bind (required when action='bind')."),
+      cwd: z
+        .string()
+        .optional()
+        .describe("Workspace directory path (required when action='bind', optional fallback for 'get'/'reset')."),
+      worker: z.string().optional().describe("Worker driver name (default: 'codex')."),
+    },
+    async (args) => {
+      try {
+        const res = jobManager.session({
+          action: args.action,
+          conversationId: args.conversation_id,
+          sessionId: args.session_id,
+          cwd: args.cwd,
+          worker: args.worker,
+        });
+        return okResult(res);
+      } catch (err) {
+        return errResult(err);
+      }
+    },
+  );
+
+  server.tool(
+    "worker_wait",
+    "Wait for a running background worker turn to finish (up to wait_seconds, default 45s).",
+    {
+      job_id: z
+        .string()
+        .optional()
+        .describe("The job_id returned by an earlier deferred call; omit to infer from conversation_id."),
+      conversation_id: z
+        .string()
+        .optional()
+        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
       wait_seconds: z
         .number()
         .min(1)
@@ -216,7 +219,11 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     },
     async (args) => {
       try {
-        const brief = await jobManager.wait(args.job_id, args.wait_seconds);
+        const brief = await jobManager.wait(
+          args.job_id,
+          args.wait_seconds,
+          args.conversation_id,
+        );
         return okResult(brief);
       } catch (err) {
         return errResult(err);
@@ -226,9 +233,13 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_status",
-    "Check non-blocking status of one job_id or list recent jobs.",
+    "Check non-blocking status of a job_id, or view the current conversation's bound session + recent jobs.",
     {
-      job_id: z.string().optional().describe("Specific job_id to inspect; omit to list recent jobs."),
+      job_id: z.string().optional().describe("Specific job_id to inspect; omit to list recent jobs and binding."),
+      conversation_id: z
+        .string()
+        .optional()
+        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
       limit: z
         .number()
         .int()
@@ -239,7 +250,11 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     },
     async (args) => {
       try {
-        const res = jobManager.status(args.job_id, args.limit ?? 10);
+        const res = jobManager.status(
+          args.job_id,
+          args.limit ?? 10,
+          args.conversation_id,
+        );
         return okResult(res);
       } catch (err) {
         return errResult(err);
@@ -249,13 +264,20 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_cancel",
-    "Terminate a running background worker process group and mark the job cancelled.",
+    "Terminate a running background worker turn process group and mark the job cancelled.",
     {
-      job_id: z.string().min(1).describe("The job_id to cancel."),
+      job_id: z
+        .string()
+        .optional()
+        .describe("The job_id to cancel; omit to cancel the active turn for conversation_id."),
+      conversation_id: z
+        .string()
+        .optional()
+        .describe("Current Antigravity conversation ID (auto-injected by hook)."),
     },
     async (args) => {
       try {
-        const brief = await jobManager.cancel(args.job_id);
+        const brief = await jobManager.cancel(args.job_id, args.conversation_id);
         return okResult(brief);
       } catch (err) {
         return errResult(err);

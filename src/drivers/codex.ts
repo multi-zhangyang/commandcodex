@@ -1,4 +1,6 @@
 import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 import { buildAugmentedEnv, resolveBinary } from "../config.js";
 import {
@@ -142,6 +144,18 @@ function assertReadOnlySafeExtraArgs(extraArgs: string[]): void {
   }
 }
 
+function hasGitAncestor(cwd: string): boolean {
+  let current = path.resolve(cwd);
+  while (true) {
+    if (fs.existsSync(path.join(current, ".git"))) {
+      return true;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+}
+
 /**
  * Build minimal, version-resilient Codex CLI arguments.
  * Only targets `codex exec` and `codex exec resume`, passing cwd via spawn and prompt via stdin (`-`).
@@ -152,11 +166,11 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
   }
 
   const args: string[] = ["exec"];
-  const isFollowup = req.kind === "followup";
+  const isResume = Boolean(req.resume);
 
-  if (isFollowup) {
+  if (isResume) {
     if (!req.sessionId) {
-      throw new Error("Codex followup requires a valid sessionId");
+      throw new Error("Codex resume requires a valid sessionId");
     }
     args.push("resume");
   }
@@ -172,9 +186,17 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
     args.push(...req.extraArgs);
   }
 
+  if (
+    fs.existsSync(req.cwd) &&
+    !hasGitAncestor(req.cwd) &&
+    !req.extraArgs.includes("--skip-git-repo-check")
+  ) {
+    args.push("--skip-git-repo-check");
+  }
+
   args.push(...permissionArgs(req.permissionMode));
 
-  if (isFollowup && req.sessionId) {
+  if (isResume && req.sessionId) {
     args.push(req.sessionId);
   }
 

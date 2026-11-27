@@ -1,22 +1,30 @@
 <div align="center">
   <img src="./plugin/assets/logo.svg" alt="commandcodex logo" width="88" height="88" />
   <h1>commandcodex</h1>
-  <p><strong>让 Antigravity CLI 担任「架构师 + 监工」，程序化调度并多轮鞭策 Codex CLI（或任意外部 CLI Worker）</strong></p>
-  <p>Plugin-First · Thick-Core / Thin-Adapter · Auto-Async · Git 独立证据 · 实时分屏围观</p>
+  <p><strong>Antigravity 出谋划策当主脑 · Codex CLI 稳扎稳打写代码与测试 · 1 对 1 持久结对搭档</strong></p>
+  <p>1:1 Paired Session Binding · PreToolUse Hook 自动绑定 · Auto-Async · Workspace Drift Sync · 实时分屏围观</p>
 </div>
 
 ---
 
 ## 为什么做 `commandcodex`？
 
-直接让终端 AI 代理硬敲子 CLI 常踩三个坑：**终端沙箱隔离导致找不到 `codex`/断网**、**长任务卡死超时**、**轻信子代理口头“已改好”却留一堆烂尾 diff**。
+和 AI 结对做项目，最舒服的分工是：
+- **Antigravity (`agy`)**：擅长发散思考、理解人话、做架构取舍与最终验收；
+- **Codex CLI (`codex`)**：像一个踏实硬核的后端与测试工程师，擅长深挖代码、批量实现与跑通验证。
 
-**`commandcodex`** 采用 **Plugin-First + Thick-Core, Thin-Adapter** 架构：
+但如果你把每次调用都做成“一次性子代理”，就会出现两个很蠢的问题：**每次派活 Codex 都要开新 Session 从零重读整个仓库**；或者恢复昨天的旧 `agy` 对话时，**找不到昨天已经培养好默契的那条 Codex Session**。
 
-- **Antigravity 当大脑与质检官**：负责发散思考、需求翻译施工单、独立检查 `git diff` 与跑测试、精准打回返工。
-- **宿主机 MCP 当手脚**：由 `agy` 在宿主机直接拉起，天然打通网络与 `~/.codex` 凭证，零沙箱摩擦。
-- **极薄抗变动 Codex 适配**：只依赖最稳定的 `codex exec --json -` 与 `codex exec resume --json <session_id> -`，工作目录走 `spawn({ cwd })`、Prompt 走 `stdin`，权限默认 `inherit`（直接尊重 `~/.codex/config.toml`），并支持 `extra_args` 纯透传与鸭子类型 JSONL 兜底解析。
-- **通用多 Worker 引擎**：90% 监工内核与具体 CLI 解耦，支持通过 `~/.commandcodex/workers.json` 零代码接入 Claude Code 或任意可执行 CLI。
+**`commandcodex` v0.3 彻底转向「1 对 1 粘性结对搭档」模型**：
+
+- **1:1 对话级持久绑定（`agy conversation_id ⇄ codex session_id`）**：
+  - 新开一个 `agy` 对话 → 首次调用自动新建一条 Codex Session，并持久化写入 `~/.commandcodex/bindings.json`。
+  - 同一个 `agy` 对话里继续推进第 2、3、10、50 轮 → **全部自动 `codex exec resume` 续聊同一个搭档 Session**，完整保留上下文与 Prompt Cache。
+  - 下次通过 `agy -c` / `agy -r` 回到旧对话 → 同一个 `conversationId` 自动命中当初的 Codex Session，无缝续上昨天的工作现场。
+- **`PreToolUse` Hook 自动注入（零心智负担）**：插件内置 [hooks.json](./plugin/hooks.json)，每次调用 `commandcodex` MCP 工具前由 Antigravity 运行时自动注入当前真实的 `conversationId`，不靠模型记性。
+- **工作区漂移自动同步**：如果你或 `agy` 在两轮之间手动改过/提交过代码，下一轮发给 Codex 时自动附带极简 `[Workspace sync note]` 列出变动文件，防止 Codex 凭旧记忆瞎改。
+- **不搞多余并发子代理**：严格 1 对 1 串行协作，省 token、不抢文件（Codex 自身内部能力留给它自己发挥）。
+- **极薄抗变动适配**：只依赖最稳定的 `codex exec --json -` 与 `codex exec resume --json <session_id> -`，非 Git 目录自动补 `--skip-git-repo-check`，也支持 `~/.commandcodex/workers.json` 零代码扩展其他 CLI。
 
 ---
 
@@ -33,7 +41,7 @@
 3. 在仓库目录执行 npm install && npm run build && npm test，确认全部测试通过。
 4. 运行 node scripts/install-agy.mjs（如需写入 ~/.local/bin 和 ~/.gemini 请申请必要权限），校验并安装 Antigravity 插件及 commandcodex CLI 软链。
 5. 运行 commandcodex doctor 和 agy plugin list --json 验证插件已启用且驱动健康。
-6. 完成后提示我重载/重开一次 agy 会话，并告诉我如何用 worker_review 和 commandcodex watch 做第一次试跑。
+6. 完成后提示我重载/重开一次 agy 会话，并告诉我如何用 worker_send / worker_review 和 commandcodex watch 开始 1 对 1 结对开发。
 ```
 
 ### English Prompt (Copy & paste into your `agy` session)
@@ -45,7 +53,7 @@ Please deploy and install commandcodex (https://github.com/multi-zhangyang/comma
 3. Inside that directory, run `npm install && npm run build && npm test` and verify all tests pass.
 4. Run `node scripts/install-agy.mjs` to strictly validate and install the Antigravity plugin and symlink `~/.local/bin/commandcodex`.
 5. Verify with `commandcodex doctor` and `agy plugin list --json` that the plugin is enabled and drivers are healthy.
-6. Tell me to reload/restart my `agy` session and show how to test it with `worker_review` and `commandcodex watch`.
+6. Tell me to reload/restart my `agy` session and show how to start paired coding with `worker_send`, `worker_review`, and `commandcodex watch`.
 ```
 
 ---
@@ -59,22 +67,25 @@ flowchart TB
     User -.->|"随时亲自接管"| Resume["codex resume <session_id>"]
 
     subgraph Plugin["Antigravity Plugin (commandcodex)"]
-        Rules["rules/AGENTS.md (极简路由)"]
-        Skill["skills/cli-supervisor/SKILL.md (监工 SOP)"]
+        Hook["hooks.json (PreToolUse)<br/>自动注入真实 conversationId"]
+        Rules["rules/AGENTS.md (1:1 结对路由)"]
+        Skill["skills/cli-supervisor/SKILL.md (结对 SOP)"]
         MCPCfg["mcp_config.json (Stdio)"]
     end
 
-    Agy <-->|"MCP Stdio JSON-RPC"| Server["commandcodex MCP Server (7 个通用工具)"]
+    Agy <-->|"MCP Stdio JSON-RPC"| Server["commandcodex MCP Server (7 个结对工具)"]
+    Agy -.->|"工具调用前自动注入"| Hook
     Agy -.->|"按需加载"| Skill
 
-    subgraph Core["通用监工内核 (90% 与具体 CLI 解耦)"]
-        Server --> JM["JobManager<br/>Auto-Async(35s) / 多写锁 / 3轮熔断 / 进程组清理"]
+    subgraph Core["1:1 结对调度内核"]
+        Server --> JM["JobManager<br/>1:1 会话自动续聊 / 串行保护 / 漂移同步 / Auto-Async"]
+        JM --> Bind["BindingStore (~/.commandcodex/bindings.json)<br/>conversation_id ⇄ session_id + git 指纹"]
         JM --> Store["RunStore (~/.commandcodex/runs/)<br/>10 MiB 硬上限 + 按字节窗口读尾部"]
         JM --> Git["GitInspector<br/>独立采集 changed_files + diff --stat"]
         JM --> Reg["DriverRegistry (WorkerDriver + Capabilities)"]
     end
 
-    Reg --> D1["CodexExecDriver (~140行)<br/>exec --json / exec resume --json"]
+    Reg --> D1["CodexExecDriver<br/>exec --json / exec resume --json"]
     Reg --> D2["GenericExecDriver<br/>~/.commandcodex/workers.json 零代码扩展"]
     Store -.->|"fs.watch + 轮询"| Watch
 ```
@@ -92,26 +103,27 @@ npm test
 npm run install:agy
 ```
 
-安装完成后新开一次 `agy` 会话即可全局生效。常用终端命令：
+常用终端命令：
 
 ```bash
-commandcodex doctor          # 检查 Node、Codex/其他驱动、agy 与运行日志目录
-commandcodex list            # 查看最近任务列表
-commandcodex watch [job_id]  # 分屏实时彩色围观 Worker 动态（默认锁定最新运行任务）
+commandcodex doctor          # 检查 Node、Codex/其他驱动、agy、bindings 与运行日志目录
+commandcodex sessions        # 查看所有 agy 对话 ⇄ codex session 的 1:1 绑定表
+commandcodex list            # 查看最近任务轮次列表
+commandcodex watch [job_id]  # 分屏实时彩色围观 Worker 动态
 ```
 
 ---
 
-## MCP 工具列表（7 个高内聚监工工具）
+## MCP 工具列表（7 个 1:1 结对工具）
 
 | 工具名 | 核心能力 |
 | :--- | :--- |
-| **`worker_delegate`** | 下发新任务（默认等待 35s，超时自动转后台返回 `job_id`；同目录写锁保护） |
-| **`worker_followup`** | 按 `job_id` 或 `session_id` 续杯鞭策返工（自动累计返工轮次，默认 3 轮熔断） |
-| **`worker_review`** | 只读评审，默认 **`adversarial` 对抗式挑刺审查**（也可切 `standard`） |
-| **`worker_wait`** | 阻塞等待后台任务完成或返回最新阶段进展 |
-| **`worker_status`** | 非阻塞查看单个任务进度或最近任务列表 |
-| **`worker_cancel`** | 按进程组终止卡死/跑偏的后台任务 |
+| **`worker_send`** | **主力单一入口**：首次对话自动新建并绑定 Codex Session，后续所有轮次（含 `agy -c`/`agy -r` 恢复）自动 `resume` 同一个搭档 Session；支持 `new_session: true` 手动重置 |
+| **`worker_review`** | 只读评审（默认 `adversarial`）：默认复用当前搭档 Session（省 token、免重读仓库），传 `fresh_session: true` 可开冷会话盲审 |
+| **`worker_session`** | 管理 1:1 绑定：`get` 查看当前绑定、`reset` 解绑重开、`bind` 手动认领已有 `session_id`、`list` 列出所有绑定 |
+| **`worker_wait`** | 等待后台运行中的轮次完成（省略 `job_id` 时自动根据 `conversation_id` 推断） |
+| **`worker_status`** | 查看单任务进度，或查看当前对话绑定状态 + 最近任务列表 |
+| **`worker_cancel`** | 终止运行中的后台进程组（省略 `job_id` 时自动取消当前对话的活跃任务） |
 | **`worker_inspect`** | 按需钻取 `summary` / `last_message` / `events` / `stderr` / `prompt` / `diff`（`events`/`stderr` 按字节窗口直接读尾部） |
 
 ---
@@ -121,13 +133,13 @@ commandcodex watch [job_id]  # 分屏实时彩色围观 Worker 动态（默认�
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `COMMANDCODEX_PERMISSION_MODE` | `inherit` | `inherit`（沿用 `~/.codex/config.toml`）\| `read-only`（只读覆写）\| `bypass`（全放开免审批） |
-| `COMMANDCODEX_EXTRA_ARGS` | 空 | 透传给 CLI 的额外参数，支持 JSON 数组或空格分隔字符串（例如 `'["--skip-git-repo-check"]'`） |
+| `COMMANDCODEX_EXTRA_ARGS` | 空 | 透传给 CLI 的额外参数，支持 JSON 数组或空格分隔字符串 |
 | `COMMANDCODEX_CODEX_BIN` | `codex` | Codex 可执行文件名或绝对路径 |
+| `COMMANDCODEX_BINDINGS_FILE` | `~/.commandcodex/bindings.json` | 1:1 对话绑定文件持久化路径 |
 | `COMMANDCODEX_RUNS_DIR` | `~/.commandcodex/runs` | 运行事件流与产物落盘目录 |
 | `COMMANDCODEX_MAX_LOG_BYTES` | `10485760` (10 MiB) | 单个任务 `events.jsonl` / `stderr.log` 的最大字节上限 |
-| `COMMANDCODEX_DEFAULT_WAIT_SECONDS` | `35` | Auto-Async 默认同步等待秒数（上限 55s） |
+| `COMMANDCODEX_DEFAULT_WAIT_SECONDS` | `45` | Auto-Async 默认同步等待秒数（上限 55s） |
 | `COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS` | `900` | 单次任务硬超时秒数 |
-| `COMMANDCODEX_DEFAULT_MAX_REWORK` | `3` | 返工熔断上限轮次 |
 | `COMMANDCODEX_DEFAULT_MODEL` | 空 | 可选默认模型覆盖 |
 | `COMMANDCODEX_WORKERS_FILE` | `~/.commandcodex/workers.json` | 通用可配置 CLI Worker 清单路径 |
 | `COMMANDCODEX_WORKERS_JSON` | 空 | 内联 JSON 数组形式声明额外 CLI Worker |
@@ -156,7 +168,7 @@ commandcodex watch [job_id]  # 分屏实时彩色围观 Worker 动态（默认�
 ]
 ```
 
-如需深度定制事件解析或协议（例如接入 `codex app-server`），实现 [src/drivers/driver.ts](./src/drivers/driver.ts) 中的 `WorkerDriver` 接口并在 [src/drivers/registry.ts](./src/drivers/registry.ts) 注册即可复用全套 MCP、Auto-Async、Git 证据采集与 Watch 看板。
+如需深度定制事件解析或协议（例如接入 `codex app-server`），实现 [src/drivers/driver.ts](./src/drivers/driver.ts) 中的 `WorkerDriver` 接口并在 [src/drivers/registry.ts](./src/drivers/registry.ts) 注册即可复用全套 MCP、1:1 会话绑定、Git 证据采集与 Watch 看板。
 
 ---
 

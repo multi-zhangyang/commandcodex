@@ -6,6 +6,7 @@ import { buildAugmentedEnv } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
+import { BindingStore } from "../store/binding-store.js";
 import { RunStore } from "../store/run-store.js";
 import type { AppConfig, JobMeta, ParsedEvent } from "../types.js";
 
@@ -237,7 +238,26 @@ export function runList(config: AppConfig, limit = 20): number {
     const dur = r.duration_ms !== undefined ? `${(r.duration_ms / 1000).toFixed(1)}s` : "-";
     const sess = r.session_id ? r.session_id.slice(0, 12) : "-";
     console.log(
-      `${r.job_id}  ${r.status.padEnd(10)}  ${r.worker}/${r.kind.padEnd(8)}  r${r.rework_round}  ${dur.padStart(6)}  sess:${sess}  ${r.cwd}`,
+      `${r.job_id}  ${r.status.padEnd(10)}  ${r.worker}/${r.kind.padEnd(8)}  t${r.turn_number}  ${dur.padStart(6)}  sess:${sess}  ${r.cwd}`,
+    );
+  }
+  return 0;
+}
+
+/**
+ * List 1:1 Antigravity conversation <-> worker session bindings (`commandcodex sessions`).
+ */
+export function runSessions(config: AppConfig): number {
+  const bindingStore = new BindingStore(config.bindingsFile);
+  const bindings = bindingStore.list();
+  if (bindings.length === 0) {
+    console.log(`No session bindings found in ${config.bindingsFile}`);
+    return 0;
+  }
+
+  for (const b of bindings) {
+    console.log(
+      `conv:${b.conversation_id}  ${b.worker}  turns:${b.turn_count}  sess:${b.session_id}  ${b.cwd}`,
     );
   }
   return 0;
@@ -280,11 +300,11 @@ export async function runDoctor(
     node: process.version,
     runs_dir: config.runsDir,
     runs_dir_writable: storeWritable,
+    bindings_file: config.bindingsFile,
     default_worker: config.defaultWorker,
     default_permission_mode: config.defaultPermissionMode,
     extra_args: config.extraArgs,
     default_wait_seconds: config.defaultWaitSeconds,
-    default_max_rework: config.defaultMaxRework,
     agy_version: agyVersion,
     drivers,
   };

@@ -41,8 +41,8 @@ export class GenericExecDriver implements WorkerDriver {
   }
 
   start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle {
-    if (req.kind === "followup" && !req.sessionId) {
-      throw new Error(`Worker "${this.name}" followup requires a valid sessionId`);
+    if (req.resume && !req.sessionId) {
+      throw new Error(`Worker "${this.name}" resume requires a valid sessionId`);
     }
 
     const env = buildAugmentedEnv(req.env ?? process.env);
@@ -51,7 +51,7 @@ export class GenericExecDriver implements WorkerDriver {
     if (req.permissionMode === "read-only") {
       args.push(...(this.cfg.readOnlyArgs ?? []));
     }
-    if (req.kind === "followup") {
+    if (req.resume) {
       args.push(...(this.cfg.resumeArgs ?? []).map((arg) =>
         arg.replaceAll("{{session_id}}", () => req.sessionId!),
       ));
