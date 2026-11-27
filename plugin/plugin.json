@@ -1,5 +1,7 @@
 {
   "name": "commandcodex",
   "version": "0.2.0",
-  "logo": "assets/logo.svg"
+  "logo": "assets/logo.svg",
+  "homepage": "https://github.com/multi-zhangyang/commandcodex",
+  "repository": "https://github.com/multi-zhangyang/commandcodex"
 }

@@ -20,6 +20,11 @@
     "orchestrator"
   ],
   "license": "MIT",
+  "homepage": "https://github.com/multi-zhangyang/commandcodex#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/multi-zhangyang/commandcodex.git"
+  },
   "engines": {
     "node": ">=22.0.0"
   },
