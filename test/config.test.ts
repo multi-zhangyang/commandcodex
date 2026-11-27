@@ -112,3 +112,9 @@ test("configured registries retain Codex and skip duplicate names with stderr wa
   assert.equal(stdout.mock.callCount(), 0);
   assert.equal(stderr.mock.callCount(), 2);
 });
+test("workspace-write and shared state-home configuration are explicit", () => {
+  const config = loadConfig({ COMMANDCODEX_HOME: "/tmp/cc-home", COMMANDCODEX_PERMISSION_MODE: "workspace-write" });
+  assert.equal(config.defaultPermissionMode, "workspace-write");
+  assert.equal(config.bindingsFile, "/tmp/cc-home/bindings.json");
+  assert.equal(config.runsDir, "/tmp/cc-home/runs");
+});

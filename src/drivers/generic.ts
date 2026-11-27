@@ -76,7 +76,10 @@ export class GenericExecDriver implements WorkerDriver {
       callbacks.onExit({ exitCode, signal, error });
     };
 
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      callbacks.onActivity?.();
+      stdout.push(chunk);
+    });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => callbacks.onStderrChunk(chunk));
     child.on("error", (err: Error) => {

@@ -1,6 +1,7 @@
 #!/usr/bin/env node
+import { parseArgs } from "node:util";
 import { loadConfig } from "./config.js";
-import { runDoctor, runList, runSessions, runWatch } from "./cli/watch.js";
+import { runDoctor, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
 import { createDriverRegistry } from "./drivers/registry.js";
 import { JobManager } from "./jobs/manager.js";
 import { runMcpStdioServer } from "./mcp/server.js";
@@ -12,7 +13,12 @@ function printHelp(): void {
 
 Usage:
   commandcodex [mcp]             Start the MCP stdio server (default)
-  commandcodex watch [job_id]    Stream live events for the latest or given job
+  commandcodex watch [job_id] [--conversation <id>] [--once]
+                                Follow one conversation; --once stops after one turn
+  commandcodex takeover [job_id] [--conversation <id>]
+                                Print a safe human handoff command
+  commandcodex history [--conversation <id>] [--limit N] [--json]
+                                Show the paired conversation timeline
   commandcodex list [limit]      List recent worker turns
   commandcodex sessions          List 1:1 Antigravity conversation <-> worker session bindings
   commandcodex doctor            Inspect Node, Codex CLI, agy CLI, and RunStore health
@@ -41,8 +47,33 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "watch") {
-    const code = await runWatch(config, args[1], registry);
+    const parsed = parseArgs({ args: args.slice(1), allowPositionals: true,
+      options: { once: { type: "boolean" }, conversation: { type: "string" } } });
+    if (parsed.positionals.length > 1) throw new Error("watch accepts at most one job_id");
+    const code = await runWatch(config, parsed.positionals[0], registry,
+      { once: parsed.values.once, conversationId: parsed.values.conversation });
     process.exitCode = code;
+    return;
+  }
+
+  if (cmd === "takeover") {
+    const parsed = parseArgs({ args: args.slice(1), allowPositionals: true,
+      options: { conversation: { type: "string" } } });
+    if (parsed.positionals.length > 1) throw new Error("takeover accepts at most one job_id");
+    process.exitCode = runTakeover(config, parsed.positionals[0], parsed.values.conversation, registry);
+    return;
+  }
+
+  if (cmd === "history") {
+    const parsed = parseArgs({ args: args.slice(1), options: {
+      conversation: { type: "string" }, limit: { type: "string" }, offset: { type: "string" }, json: { type: "boolean" },
+    } });
+    const limit = parsed.values.limit === undefined ? 20 : Number(parsed.values.limit);
+    const offset = parsed.values.offset === undefined ? 0 : Number(parsed.values.offset);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new Error("history requires --limit 1..200 and a nonnegative --offset");
+    }
+    process.exitCode = runHistory(config, { conversationId: parsed.values.conversation, limit, offset, json: parsed.values.json });
     return;
   }
 

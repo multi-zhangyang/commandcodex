@@ -46,7 +46,7 @@ function main() {
   const toolCall = input?.toolCall;
   const toolName = typeof toolCall?.name === "string" ? toolCall.name : "";
   const args =
-    toolCall?.args && typeof toolCall.args === "object" ? toolCall.args : null;
+    toolCall?.args && typeof toolCall.args === "object" && !Array.isArray(toolCall.args) ? toolCall.args : null;
 
   if (!args) {
     allow();
@@ -57,15 +57,21 @@ function main() {
     const serverName =
       typeof args.ServerName === "string" ? args.ServerName : "";
     const mcpToolName = typeof args.ToolName === "string" ? args.ToolName : "";
-    if (!serverName.includes("commandcodex") || !TARGET_TOOLS.has(mcpToolName)) {
+    if (!new Set(["commandcodex", "commandcodex_commandcodex"]).has(serverName) || !TARGET_TOOLS.has(mcpToolName)) {
       allow();
       return;
     }
 
-    const innerArgs =
-      args.Arguments && typeof args.Arguments === "object" && !Array.isArray(args.Arguments)
-        ? args.Arguments
-        : {};
+    let innerArgs = args.Arguments;
+    if (typeof innerArgs === "string") {
+      try { innerArgs = JSON.parse(innerArgs); }
+      catch { allow(); return; }
+    }
+    if (innerArgs === undefined) innerArgs = {};
+    if (!innerArgs || typeof innerArgs !== "object" || Array.isArray(innerArgs)) {
+      allow();
+      return;
+    }
     if (innerArgs.conversation_id === conversationId) {
       allow();
       return;
@@ -85,7 +91,7 @@ function main() {
       allow();
       return;
     }
-    allow({ conversation_id: conversationId });
+    allow({ ...args, conversation_id: conversationId });
     return;
   }
 

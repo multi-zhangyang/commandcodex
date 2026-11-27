@@ -1,6 +1,6 @@
 {
   "name": "commandcodex",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Plugin-first MCP supervisor and live spectator CLI for orchestrating Codex CLI (and other CLI workers) from Antigravity.",
   "type": "module",
   "bin": {

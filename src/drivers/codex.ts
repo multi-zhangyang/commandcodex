@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import { buildAugmentedEnv, resolveBinary } from "../config.js";
+import { shellQuote } from "./shell-quote.js";
 import {
   createBoundedLineReader,
   forceKillProcessGroup,
@@ -27,6 +28,8 @@ function permissionArgs(mode: PermissionMode): string[] {
     case "read-only":
       // Use -c config overrides rather than -s so args stay identical on exec & exec resume.
       return ["-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"'];
+    case "workspace-write":
+      return ["-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"'];
     case "bypass":
       return ["--dangerously-bypass-approvals-and-sandbox"];
   }
@@ -161,6 +164,11 @@ function hasGitAncestor(cwd: string): boolean {
  * Only targets `codex exec` and `codex exec resume`, passing cwd via spawn and prompt via stdin (`-`).
  */
 export function buildCodexArgs(req: WorkerRunRequest): string[] {
+  for (const arg of req.extraArgs) {
+    if (arg === "--" || arg === "-" || /^(-C|--cd(?:=|$)|--cwd(?:=|$)|--last(?:=|$)|--all(?:=|$))/.test(arg)) {
+      throw new Error(`Reserved structural extra_args flag: ${arg}`);
+    }
+  }
   if (req.permissionMode === "read-only" && req.extraArgs.length > 0) {
     assertReadOnlySafeExtraArgs(req.extraArgs);
   }
@@ -249,7 +257,10 @@ export class CodexExecDriver implements WorkerDriver {
       callbacks.onExit({ exitCode, signal, error });
     };
 
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      callbacks.onActivity?.();
+      stdout.push(chunk);
+    });
 
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
@@ -321,7 +332,8 @@ export class CodexExecDriver implements WorkerDriver {
     }
   }
 
-  takeoverCommand(sessionId: string): string {
-    return `codex resume ${sessionId}`;
+  takeoverCommand(sessionId: string, cwd?: string): string {
+    const command = `${shellQuote(this.codexBin)} resume ${shellQuote(sessionId)}`;
+    return cwd ? `cd ${shellQuote(cwd)} && ${command}` : command;
   }
 }

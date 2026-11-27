@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import { RunStore } from "../src/store/run-store.js";
+import type { JobMeta } from "../src/types.js";
 
 function createStore(t: TestContext, maxLogBytes = 4096): { store: RunStore; jobId: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-store-"));
@@ -161,4 +162,21 @@ test("RunStore reports unclipped small artifacts and missing logs accurately", (
   assert.deepEqual(store.readArtifact(jobId, "events"), {
     file_path: store.artifactPath(jobId, "events.jsonl"), content: '{"ok":true}\n', truncated: false,
   });
+});
+
+test("history filters before pagination and orders same-timestamp turns by persistent sequence", (t) => {
+  const { store } = createStore(t);
+  const created_at = "2026-11-28T01:02:03.000Z";
+  const base: JobMeta = { job_id: "z-first", cwd: "/repo", worker: "codex", kind: "send", status: "failed",
+    permission_mode: "inherit", turn_number: 1, read_only: false, conversation_id: "pair", created_at, updated_at: created_at };
+  store.createRun(base, "first");
+  store.createRun({ ...base, job_id: "a-second", kind: "review", status: "completed" }, "second");
+  store.createRun({ ...base, job_id: "m-third", status: "cancelled", session_id: "rebound-session" }, "third");
+  for (let i = 0; i < 5; i++) store.createRun({ ...base, job_id: `other-${i}`, conversation_id: "other" }, "other");
+  const reloaded = new RunStore(store.runsDir);
+  assert.deepEqual(reloaded.queryRuns({ conversationId: "pair", limit: 2 }).map((meta) => meta.job_id), ["m-third", "a-second"]);
+  assert.deepEqual(reloaded.queryRuns({ conversationId: "pair", limit: 1, offset: 2 }).map((meta) => meta.job_id), ["z-first"]);
+  assert.deepEqual(reloaded.queryRuns({ conversationId: "unknown" }), []);
+  assert.deepEqual(reloaded.queryRuns({ conversationId: "pair", worker: "unavailable" }), []);
+  assert.throws(() => store.runDir(".."), /Invalid job_id/);
 });

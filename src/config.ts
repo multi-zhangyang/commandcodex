@@ -8,6 +8,7 @@ import type { AppConfig, PermissionMode } from "./types.js";
 const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "inherit",
   "read-only",
+  "workspace-write",
   "bypass",
 ]);
 
@@ -160,6 +161,7 @@ export function resolveBinary(
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const homeDir = os.homedir();
+  const stateDir = expandHome(env.COMMANDCODEX_HOME?.trim() || "~/.commandcodex", homeDir);
   const maxWaitSeconds = parseIntBounded(
     env.COMMANDCODEX_MAX_WAIT_SECONDS,
     55,
@@ -176,11 +178,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   return {
     codexBin: expandHome(env.COMMANDCODEX_CODEX_BIN?.trim() || "codex", homeDir),
     runsDir: expandHome(
-      env.COMMANDCODEX_RUNS_DIR?.trim() || "~/.commandcodex/runs",
+      env.COMMANDCODEX_RUNS_DIR?.trim() || path.join(stateDir, "runs"),
       homeDir,
     ),
     bindingsFile: expandHome(
-      env.COMMANDCODEX_BINDINGS_FILE?.trim() || "~/.commandcodex/bindings.json",
+      env.COMMANDCODEX_BINDINGS_FILE?.trim() || path.join(stateDir, "bindings.json"),
       homeDir,
     ),
     maxLogBytes: parseIntBounded(
@@ -190,7 +192,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       500 * 1024 * 1024,
     ),
     workersFile: expandHome(
-      env.COMMANDCODEX_WORKERS_FILE?.trim() || "~/.commandcodex/workers.json",
+      env.COMMANDCODEX_WORKERS_FILE?.trim() || path.join(stateDir, "workers.json"),
       homeDir,
     ),
     workersJson: env.COMMANDCODEX_WORKERS_JSON,

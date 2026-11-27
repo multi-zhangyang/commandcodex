@@ -1,7 +1,24 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { z } from "zod";
 import type { SessionBinding } from "../types.js";
+import { withFileLock } from "./file-lock.js";
+
+const bindingSchema = z.object({
+  conversation_id: z.string().trim().min(1),
+  worker: z.string().trim().min(1),
+  session_id: z.string().trim().min(1),
+  cwd: z.string().min(1),
+  turn_count: z.number().int().nonnegative(),
+  last_job_id: z.string(),
+  latest_job_id: z.string().optional(),
+  last_permission_mode: z.enum(["inherit", "read-only", "workspace-write", "bypass"]).optional(),
+  last_git_fingerprint: z.string().optional(),
+  last_git_files: z.array(z.string()).optional(),
+  created_at: z.string().datetime(),
+  updated_at: z.string().datetime(),
+});
 
 function writeFileAtomic(filePath: string, content: string): void {
   const dir = path.dirname(filePath);
@@ -20,23 +37,29 @@ function writeFileAtomic(filePath: string, content: string): void {
 export class BindingStore {
   constructor(readonly filePath: string) {}
 
-  private loadMap(): Record<string, SessionBinding> {
+  private loadMap(preserveCorruption = false): Record<string, SessionBinding> {
     if (!fs.existsSync(this.filePath)) {
-      return {};
+      return Object.create(null) as Record<string, SessionBinding>;
     }
     try {
       const raw = fs.readFileSync(this.filePath, "utf8");
       const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, SessionBinding>;
+      const entries = z.record(bindingSchema).parse(parsed);
+      for (const [key, binding] of Object.entries(entries)) {
+        if (key !== binding.conversation_id) throw new Error("Binding key does not match conversation_id");
       }
-      return {};
+      return Object.assign(Object.create(null), entries) as Record<string, SessionBinding>;
     } catch (err) {
       console.error(
         `[commandcodex] Failed to read bindings file (${this.filePath}):`,
         err instanceof Error ? err.message : String(err),
       );
-      return {};
+      if (preserveCorruption) {
+        const backup = `${this.filePath}.corrupt-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+        // Do not replace the original if preserving it fails (permissions, I/O errors, etc.).
+        fs.copyFileSync(this.filePath, backup, fs.constants.COPYFILE_EXCL);
+      }
+      return Object.create(null) as Record<string, SessionBinding>;
     }
   }
 
@@ -50,19 +73,43 @@ export class BindingStore {
   }
 
   set(binding: SessionBinding): void {
-    const map = this.loadMap();
-    map[binding.conversation_id] = binding;
-    this.saveMap(map);
+    const validated = bindingSchema.parse(binding);
+    withFileLock(`${this.filePath}.lock`, () => {
+      const map = this.loadMap(true);
+      for (const existing of Object.values(map)) {
+        if (existing.conversation_id !== validated.conversation_id &&
+            existing.worker === validated.worker && existing.session_id === validated.session_id) {
+          throw new Error(`Worker session is already bound to conversation "${existing.conversation_id}"`);
+        }
+      }
+      map[validated.conversation_id] = validated;
+      this.saveMap(map);
+    });
+  }
+
+  /** Merge pointers atomically without replacing a pairing established by another process. */
+  update(conversationId: string, update: (binding: SessionBinding) => SessionBinding): void {
+    withFileLock(`${this.filePath}.lock`, () => {
+      const map = this.loadMap(true);
+      if (!map[conversationId]) return;
+      const binding = bindingSchema.parse(update(map[conversationId]));
+      if (binding.conversation_id !== conversationId || binding.worker !== map[conversationId].worker ||
+          binding.session_id !== map[conversationId].session_id) {
+        throw new Error("Binding updates cannot change pairing identity; use set instead");
+      }
+      map[conversationId] = binding;
+      this.saveMap(map);
+    });
   }
 
   delete(conversationId: string): boolean {
-    const map = this.loadMap();
-    if (!(conversationId in map)) {
-      return false;
-    }
-    delete map[conversationId];
-    this.saveMap(map);
-    return true;
+    return withFileLock(`${this.filePath}.lock`, () => {
+      const map = this.loadMap(true);
+      if (!Object.hasOwn(map, conversationId)) return false;
+      delete map[conversationId];
+      this.saveMap(map);
+      return true;
+    });
   }
 
   list(): SessionBinding[] {

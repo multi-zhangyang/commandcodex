@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { buildCodexArgs, filterReadOnlySafeArgs } from "../src/drivers/codex.js";
+import { CodexExecDriver } from "../src/drivers/codex.js";
+import { execFileSync } from "node:child_process";
 import type { WorkerRunRequest } from "../src/types.js";
 
 function makeReq(overrides: Partial<WorkerRunRequest> = {}): WorkerRunRequest {
@@ -103,6 +105,33 @@ test("buildCodexArgs throws if resume lacks sessionId", () => {
     () => buildCodexArgs(makeReq({ kind: "send", resume: true, sessionId: undefined })),
     /sessionId/i,
   );
+});
+
+test("workspace-write explicitly overrides sandbox and approval policy on new and resumed turns", () => {
+  for (const resume of [false, true]) {
+    const args = buildCodexArgs(makeReq({ resume, sessionId: "session", permissionMode: "workspace-write" }));
+    assert.deepEqual(args, ["exec", ...(resume ? ["resume"] : []), "--json", "-c", 'sandbox_mode="workspace-write"',
+      "-c", 'approval_policy="never"', ...(resume ? ["session"] : []), "-"]);
+  }
+});
+
+test("structural extra arguments cannot change workspace or resume selection", () => {
+  for (const flag of ["-C", "-C/tmp", "--cd", "--cd=/tmp", "--cwd=/tmp", "--", "-", "--last", "--all"]) {
+    assert.throws(() => buildCodexArgs(makeReq({ extraArgs: [flag] })), /Reserved structural/);
+  }
+});
+
+test("takeover uses the configured binary and safely quotes cwd and session ID", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-quoted-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cwd = path.join(dir, "repo ' $(not-executed)");
+  fs.mkdirSync(cwd);
+  const bin = path.join(dir, "codex ' custom");
+  fs.writeFileSync(bin, '#!/usr/bin/env node\nconsole.log(JSON.stringify({ cwd: process.cwd(), args: process.argv.slice(2) }));\n', { mode: 0o755 });
+  const session = "session ' $(not-executed)";
+  const command = new CodexExecDriver(bin).takeoverCommand(session, cwd);
+  const result = JSON.parse(execFileSync("sh", ["-c", command], { encoding: "utf8" }));
+  assert.deepEqual(result, { cwd, args: ["resume", session] });
 });
 
 test("buildCodexArgs auto-adds --skip-git-repo-check only for existing non-git directories", (t) => {

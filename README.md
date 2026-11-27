@@ -15,16 +15,17 @@
 
 但如果你把每次调用都做成“一次性子代理”，就会出现两个很蠢的问题：**每次派活 Codex 都要开新 Session 从零重读整个仓库**；或者恢复昨天的旧 `agy` 对话时，**找不到昨天已经培养好默契的那条 Codex Session**。
 
-**`commandcodex` v0.3 彻底转向「1 对 1 粘性结对搭档」模型**：
+**`commandcodex` v0.4 采用「1 对 1 粘性结对搭档」模型**：
 
 - **1:1 对话级持久绑定（`agy conversation_id ⇄ codex session_id`）**：
-  - 新开一个 `agy` 对话 → 首次调用自动新建一条 Codex Session，并持久化写入 `~/.commandcodex/bindings.json`。
+  - 新开一个 `agy` 对话 → 首次调用自动新建一条 Codex Session，并持久化写入 `~/.commandcodex/bindings.json`（支持跨进程文件锁、严格 1:1 唯一性校验与损坏备份保护）。
   - 同一个 `agy` 对话里继续推进第 2、3、10、50 轮 → **全部自动 `codex exec resume` 续聊同一个搭档 Session**，完整保留上下文与 Prompt Cache。
-  - 下次通过 `agy -c` / `agy -r` 回到旧对话 → 同一个 `conversationId` 自动命中当初的 Codex Session，无缝续上昨天的工作现场。
-- **`PreToolUse` Hook 自动注入（零心智负担）**：插件内置 [hooks.json](./plugin/hooks.json)，每次调用 `commandcodex` MCP 工具前由 Antigravity 运行时自动注入当前真实的 `conversationId`，不靠模型记性。
-- **工作区漂移自动同步**：如果你或 `agy` 在两轮之间手动改过/提交过代码，下一轮发给 Codex 时自动附带极简 `[Workspace sync note]` 列出变动文件，防止 Codex 凭旧记忆瞎改。
-- **不搞多余并发子代理**：严格 1 对 1 串行协作，省 token、不抢文件（Codex 自身内部能力留给它自己发挥）。
-- **极薄抗变动适配**：只依赖最稳定的 `codex exec --json -` 与 `codex exec resume --json <session_id> -`，非 Git 目录自动补 `--skip-git-repo-check`，也支持 `~/.commandcodex/workers.json` 零代码扩展其他 CLI。
+  - 下次通过 `agy -c` / `agy -r` 回到旧对话 → **`SessionStart` Hook** 启动时自动提示已恢复的 1:1 绑定与上一轮进度，继续直接沿用原 Codex Session。
+- **`PreToolUse` + `SessionStart` 双 Hook 自动绑定**：插件内置 [hooks.json](./plugin/hooks.json)，工具调用前自动注入真实 `conversationId`，恢复对话时自动显示结对恢复提示。
+- **本轮净改动采集（`turn_changed_files`）+ 工作区漂移同步**：基于 NUL 分隔的回合前后工作区内容快照精确识别本轮净修改（哪怕对已脏文件二次编辑也能捕获），并在两轮之间发生外部改动时自动附带 `[Workspace sync note]`。
+- **实时心跳与卡死感知 + 持续多轮分屏围观**：`worker_status` / `worker_wait` / `commandcodex watch` 实时追踪 `last_activity_at`、`current_activity` 与 `idle_seconds`；`watch` 默认持续跟踪同一对话的后续 Send 与 Review（`--once` 可单轮退出）。
+- **对话历史时间线 & 安全接管**：支持 `worker_session(action="history")`、`commandcodex history` 回看完整结对轨迹（含 Review 与旧 Session），以及 `commandcodex takeover` 打印安全的人工接管命令。
+- **极薄抗变动适配**：只依赖稳定的 `codex exec --json -` 与 `codex exec resume --json <session_id> -`，提供 `inherit` / `read-only` / `workspace-write` / `bypass` 权限预设，也支持 `~/.commandcodex/workers.json` 零代码扩展其他 CLI。
 
 ---
 
@@ -67,7 +68,7 @@ flowchart TB
     User -.->|"随时亲自接管"| Resume["codex resume <session_id>"]
 
     subgraph Plugin["Antigravity Plugin (commandcodex)"]
-        Hook["hooks.json (PreToolUse)<br/>自动注入真实 conversationId"]
+        Hook["hooks.json (PreToolUse + SessionStart)<br/>自动注入 conversationId / 恢复结对提示"]
         Rules["rules/AGENTS.md (1:1 结对路由)"]
         Skill["skills/cli-supervisor/SKILL.md (结对 SOP)"]
         MCPCfg["mcp_config.json (Stdio)"]
@@ -106,10 +107,12 @@ npm run install:agy
 常用终端命令：
 
 ```bash
-commandcodex doctor          # 检查 Node、Codex/其他驱动、agy、bindings 与运行日志目录
-commandcodex sessions        # 查看所有 agy 对话 ⇄ codex session 的 1:1 绑定表
-commandcodex list            # 查看最近任务轮次列表
-commandcodex watch [job_id]  # 分屏实时彩色围观 Worker 动态
+commandcodex doctor                         # 检查 Node、Codex/其他驱动、agy、bindings 与运行日志目录
+commandcodex sessions                       # 查看所有 agy 对话 ⇄ codex session 的 1:1 绑定表
+commandcodex history [--conversation <id>]  # 查看某条对话完整结对时间线（含 send/review/历史会话）
+commandcodex list                           # 查看最近任务轮次列表
+commandcodex watch [job_id] [--once]        # 持续分屏实时围观同一对话的多轮动态（--once 单轮退出）
+commandcodex takeover [job_id]              # 安全检查当前运行态并打印可复制的人工接管命令
 ```
 
 ---
@@ -118,12 +121,12 @@ commandcodex watch [job_id]  # 分屏实时彩色围观 Worker 动态
 
 | 工具名 | 核心能力 |
 | :--- | :--- |
-| **`worker_send`** | **主力单一入口**：首次对话自动新建并绑定 Codex Session，后续所有轮次（含 `agy -c`/`agy -r` 恢复）自动 `resume` 同一个搭档 Session；支持 `new_session: true` 手动重置 |
-| **`worker_review`** | 只读评审（默认 `adversarial`）：默认复用当前搭档 Session（省 token、免重读仓库），传 `fresh_session: true` 可开冷会话盲审 |
-| **`worker_session`** | 管理 1:1 绑定：`get` 查看当前绑定、`reset` 解绑重开、`bind` 手动认领已有 `session_id`、`list` 列出所有绑定 |
-| **`worker_wait`** | 等待后台运行中的轮次完成（省略 `job_id` 时自动根据 `conversation_id` 推断） |
-| **`worker_status`** | 查看单任务进度，或查看当前对话绑定状态 + 最近任务列表 |
-| **`worker_cancel`** | 终止运行中的后台进程组（省略 `job_id` 时自动取消当前对话的活跃任务） |
+| **`worker_send`** | **主力单一入口**：首次对话自动新建并绑定 Codex Session，后续所有轮次（含 `agy -c`/`agy -r` 恢复）自动 `resume` 同一个搭档 Session；支持 `new_session: true` 手动重置，返回 `turn_changed_files` 与实时活动心跳 |
+| **`worker_review`** | 只读评审（默认 `adversarial`）：默认复用当前搭档 Session（省 token、免重读仓库），传 `fresh_session: true` 可开冷会话盲审；支持 `timeout_seconds` |
+| **`worker_session`** | 管理 1:1 绑定与时间线：`get` 查看当前绑定、`reset` 解绑重开、`bind` 手动认领已有 `session_id`（严格 1:1 唯一性）、`list` 列出所有绑定、`history` 分页查询完整对话时间线 |
+| **`worker_wait`** | 等待后台运行中的轮次完成（省略 `job_id` 时自动追踪当前对话最新 `latest_job_id`，含 Review） |
+| **`worker_status`** | 查看单任务实时活动心跳（`last_activity_at`、`idle_seconds`、`current_activity`）或当前对话绑定状态 + 作用域内最近任务 |
+| **`worker_cancel`** | 终止运行中的后台进程组（严格按当前 `conversation_id` 作用域取消，绝不误杀其他对话） |
 | **`worker_inspect`** | 按需钻取 `summary` / `last_message` / `events` / `stderr` / `prompt` / `diff`（`events`/`stderr` 按字节窗口直接读尾部） |
 
 ---
@@ -132,7 +135,7 @@ commandcodex watch [job_id]  # 分屏实时彩色围观 Worker 动态
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `COMMANDCODEX_PERMISSION_MODE` | `inherit` | `inherit`（沿用 `~/.codex/config.toml`）\| `read-only`（只读覆写）\| `bypass`（全放开免审批） |
+| `COMMANDCODEX_PERMISSION_MODE` | `inherit` | `inherit`（沿用 `~/.codex/config.toml`）\| `read-only`（只读覆写）\| `workspace-write`（工作区可写免审批覆写）\| `bypass`（全放开免审批） |
 | `COMMANDCODEX_EXTRA_ARGS` | 空 | 透传给 CLI 的额外参数，支持 JSON 数组或空格分隔字符串 |
 | `COMMANDCODEX_CODEX_BIN` | `codex` | Codex 可执行文件名或绝对路径 |
 | `COMMANDCODEX_BINDINGS_FILE` | `~/.commandcodex/bindings.json` | 1:1 对话绑定文件持久化路径 |

@@ -129,6 +129,27 @@ test("MCP Stdio server exposes 7 paired tools and runs 1:1 send/review/session/s
       section: "last_message",
     });
     assert.equal(inspectJson.content, "NEW:hello from mcp");
+
+    const { body: history } = await call("worker_session", {
+      action: "history", conversation_id: "conv-e2e", limit: 2, offset: 1, worker: "codex",
+    });
+    assert.equal(history.total, 3);
+    assert.deepEqual(history.jobs.map((job: { job_id: string }) => job.job_id), [turn2.job_id, turn1.job_id]);
+    const { body: empty } = await call("worker_status", { conversation_id: "missing-pair" });
+    assert.deepEqual(empty.jobs, []);
+    const { body: writable } = await call("worker_send", {
+      conversation_id: "conv-e2e", cwd: repoDir, message: "switch back to editing",
+      permission_mode: "workspace-write", wait_seconds: 10,
+    });
+    assert.equal(writable.resumed_session, true);
+    assert.equal(writable.session_id, turn1.session_id);
+    assert.equal(writable.permission_mode, "workspace-write");
+    const { body: timedReview, res: reviewResponse } = await call("worker_review", {
+      conversation_id: "conv-e2e", cwd: repoDir, timeout_seconds: 10, wait_seconds: 10,
+    });
+    assert.notEqual(reviewResponse.isError, true);
+    assert.equal(timedReview.status, "completed");
+
   } finally {
     await client.close().catch(() => {});
     await transport.close().catch(() => {});

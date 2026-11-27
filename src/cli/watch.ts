@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { StringDecoder } from "node:string_decoder";
+import { activityFields } from "../jobs/activity.js";
 import { buildAugmentedEnv } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
@@ -76,123 +78,186 @@ function isTerminalStatus(status: JobMeta["status"]): boolean {
   return status !== "running";
 }
 
-function resolveWatchTarget(store: RunStore, explicitJobId?: string): JobMeta | undefined {
-  if (explicitJobId) {
-    return store.getMeta(explicitJobId);
-  }
-  const recent = store.listRuns(20);
-  return recent.find((m) => m.status === "running") ?? recent[0];
+export interface WatchOptions {
+  once?: boolean;
+  conversationId?: string;
+  pollIntervalMs?: number;
 }
 
-/**
- * Live spectator command (`commandcodex watch [job_id]`).
- */
+/** A single outer lifecycle follows every unseen turn in one conversation. */
 export async function runWatch(
   config: AppConfig,
   explicitJobId?: string,
   registry: DriverRegistry = createDriverRegistry(config),
+  options: WatchOptions = {},
 ): Promise<number> {
   const store = new RunStore(config.runsDir, config.maxLogBytes);
   const useColor = Boolean(process.stdout.isTTY);
-  const meta = resolveWatchTarget(store, explicitJobId);
-
-  if (!meta) {
-    console.error(
-      explicitJobId
-        ? `Job "${explicitJobId}" not found in ${config.runsDir}`
-        : `No jobs recorded yet in ${config.runsDir}`,
-    );
+  let conversationId = options.conversationId?.trim() || undefined;
+  const initialRuns = store.queryRuns({ conversationId, limit: Infinity });
+  const initial = explicitJobId ? store.getMeta(explicitJobId)
+    : initialRuns.find((meta) => meta.status === "running") ?? initialRuns[0];
+  if (explicitJobId && !initial) {
+    console.error(`Job "${explicitJobId}" not found in ${config.runsDir}`);
     return 1;
   }
-
-  console.log(
-    color(
-      ANSI.bold,
-      `Watching job ${meta.job_id} (${meta.worker}/${meta.kind}) in ${meta.cwd}`,
-      useColor,
-    ),
-  );
-  console.log(color(ANSI.dim, `Artifacts: ${store.runDir(meta.job_id)}`, useColor));
-
-  const eventsFile = store.artifactPath(meta.job_id, "events.jsonl");
-  const parser = new JsonlStreamParser();
-  let offset = 0;
-
-  const drain = () => {
-    if (!fs.existsSync(eventsFile)) return;
-    const stat = fs.statSync(eventsFile);
-    if (stat.size <= offset) return;
-    const fd = fs.openSync(eventsFile, "r");
-    try {
-      const length = stat.size - offset;
-      const buf = Buffer.alloc(length);
-      fs.readSync(fd, buf, 0, length, offset);
-      offset = stat.size;
-      const events = parser.push(buf.toString("utf8"));
-      for (const ev of events) {
-        const line = formatEventLine(ev, useColor, meta.worker);
-        if (line) console.log(line);
-      }
-    } finally {
-      fs.closeSync(fd);
-    }
-  };
-
-  drain();
-
-  const initialMeta = store.getMeta(meta.job_id) ?? meta;
-  if (isTerminalStatus(initialMeta.status)) {
-    printWatchFooter(initialMeta, useColor, registry);
-    return 0;
+  if (initial && conversationId && initial.conversation_id !== conversationId) {
+    console.error("The selected job belongs to another conversation");
+    return 1;
   }
+  conversationId ??= initial?.conversation_id;
+  const seen = new Set<string>();
+  if (initial) {
+    const index = initialRuns.findIndex((meta) => meta.job_id === initial.job_id);
+    for (const older of initialRuns.slice(index + 1)) seen.add(older.job_id);
+  }
+  let nextInitial = initial;
+  let current: { meta: JobMeta; parser: JsonlStreamParser; decoder: StringDecoder; offset: number; activity: string } | undefined;
+  let waiting = false;
 
-  await new Promise<void>((resolve) => {
-    let finished = false;
+  return new Promise<number>((resolve) => {
+    let stopped = false;
     let watcher: fs.FSWatcher | undefined;
-    let pollTimer: NodeJS.Timeout;
-
-    const cleanup = () => {
-      if (finished) return;
-      finished = true;
+    let watcherFailed = false;
+    let pollTimer: NodeJS.Timeout | undefined;
+    const stop = (code = 0) => {
+      if (stopped) return;
+      stopped = true;
       clearInterval(pollTimer);
       watcher?.close();
-      drain();
-      const finalEvents = parser.flush();
-      for (const ev of finalEvents) {
-        const line = formatEventLine(ev, useColor, meta.worker);
+      process.off("SIGINT", detach);
+      resolve(code);
+    };
+    const detach = () => {
+      console.log(color(ANSI.dim, "\nDetached from watch; worker continues running.", useColor));
+      stop();
+    };
+    const printEvents = (events: ParsedEvent[]) => {
+      for (const event of events) {
+        const line = formatEventLine(event, useColor, current!.meta.worker);
         if (line) console.log(line);
       }
-      const latestMeta = store.getMeta(meta.job_id) ?? initialMeta;
-      printWatchFooter(latestMeta, useColor, registry);
-      resolve();
     };
-
-    try {
-      watcher = fs.watch(path.dirname(eventsFile), () => {
-        drain();
-        const latest = store.getMeta(meta.job_id);
-        if (latest && isTerminalStatus(latest.status)) {
-          cleanup();
+    const drain = () => {
+      if (!current) return;
+      const file = store.artifactPath(current.meta.job_id, "events.jsonl");
+      let fd: number;
+      try { fd = fs.openSync(file, "r"); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return; throw err; }
+      try {
+        const size = fs.fstatSync(fd).size;
+        if (size < current.offset) {
+          current.offset = 0;
+          current.parser = new JsonlStreamParser();
+          current.decoder = new StringDecoder("utf8");
         }
-      });
-    } catch {
-      // Polling fallback covers environments where fs.watch is unavailable.
-    }
-
-    pollTimer = setInterval(() => {
-      drain();
-      const latest = store.getMeta(meta.job_id);
-      if (latest && isTerminalStatus(latest.status)) {
-        cleanup();
+        const buffer = Buffer.alloc(Math.min(64 * 1024, Math.max(0, size - current.offset)));
+        while (current.offset < size) {
+          const read = fs.readSync(fd, buffer, 0, Math.min(buffer.length, size - current.offset), current.offset);
+          if (!read) break;
+          current.offset += read;
+          printEvents(current.parser.push(current.decoder.write(buffer.subarray(0, read))));
+        }
+      } finally { fs.closeSync(fd); }
+    };
+    const tick = () => {
+      if (stopped) return;
+      try {
+        if (!watcher && !watcherFailed && fs.existsSync(config.runsDir)) {
+          try {
+            watcher = fs.watch(config.runsDir, tick);
+            watcher.on("error", () => {
+              watcher?.close();
+              watcher = undefined;
+              watcherFailed = true; // Polling also observes changes inside run subdirectories.
+            });
+          } catch { watcherFailed = true; }
+        }
+        for (let transitions = 0; transitions < 100 && !stopped; transitions++) {
+          if (!current) {
+            const runs = store.queryRuns({ conversationId, limit: Infinity });
+            const next = nextInitial ?? (conversationId
+              ? runs.toReversed().find((meta) => !seen.has(meta.job_id))
+              : runs.toReversed().find((meta) => !seen.has(meta.job_id)));
+            nextInitial = undefined;
+            if (!next || seen.has(next.job_id)) {
+              if (!waiting) {
+                console.log(color(ANSI.dim, `Waiting for ${conversationId ? `conversation ${conversationId}'s next turn` : "the first worker turn"}... (Ctrl+C detaches)`, useColor));
+                waiting = true;
+              }
+              return;
+            }
+            conversationId ??= next.conversation_id;
+            waiting = false;
+            current = { meta: next, parser: new JsonlStreamParser(), decoder: new StringDecoder("utf8"), offset: 0, activity: "" };
+            console.log(color(ANSI.bold, `\nWatching job ${next.job_id} (${next.worker}/${next.kind}, turn ${next.turn_number}) in ${next.cwd}`, useColor));
+            console.log(color(ANSI.dim, `Conversation: ${conversationId ?? "legacy job"}; permission: ${next.permission_mode}; artifacts: ${store.runDir(next.job_id)}`, useColor));
+          }
+          drain();
+          current.meta = store.getMeta(current.meta.job_id) ?? current.meta;
+          if (isTerminalStatus(current.meta.status)) {
+            printEvents(current.parser.push(current.decoder.end()));
+            printEvents(current.parser.flush());
+            printWatchFooter(current.meta, useColor, registry);
+            seen.add(current.meta.job_id);
+            current = undefined;
+            if (options.once || !conversationId) { stop(); return; }
+            continue;
+          }
+          const activity = activityFields(current.meta);
+          const idle = Math.floor(activity.idle_seconds ?? 0);
+          const key = `${activity.current_activity}:${Math.floor(idle / 5)}`;
+          if (key !== current.activity) {
+            current.activity = key;
+            console.log(color(ANSI.dim, `[activity] ${activity.current_activity ?? "working"}; idle ${idle}s${idle >= 30 ? " (quiet command or possible stall)" : ""}`, useColor));
+          }
+          return;
+        }
+      } catch (err) {
+        console.error("[commandcodex] watch read failed:", err instanceof Error ? err.message : String(err));
+        stop(1);
       }
-    }, 500);
-
-    process.once("SIGINT", () => {
-      console.log(color(ANSI.dim, "\nDetached from watch.", useColor));
-      cleanup();
-    });
+    };
+    process.once("SIGINT", detach);
+    pollTimer = setInterval(tick, options.pollIntervalMs ?? 500);
+    tick();
   });
+}
 
+/** History always filters the conversation before applying pagination. */
+export function runHistory(config: AppConfig, options: { conversationId?: string; limit?: number; offset?: number; json?: boolean } = {}): number {
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
+  const conversationId = options.conversationId ?? store.listRuns(1)[0]?.conversation_id;
+  const jobs = store.queryRuns({ conversationId, limit: options.limit ?? 20, offset: options.offset ?? 0 });
+  if (options.json) console.log(JSON.stringify({ conversation_id: conversationId, jobs }, null, 2));
+  else if (!jobs.length) console.log("No turns recorded for this conversation.");
+  else for (const job of jobs) console.log(`${job.job_id}  ${job.created_at}  ${job.kind}  ${job.status}  turn:${job.turn_number}  session:${job.session_id ?? "-"}`);
+  return 0;
+}
+
+/** Print a handoff only when no turn for this pairing/workspace is recorded as running. */
+export function runTakeover(config: AppConfig, explicitJobId?: string, conversationId?: string,
+  registry: DriverRegistry = createDriverRegistry(config)): number {
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
+  const bindings = new BindingStore(config.bindingsFile);
+  const meta = explicitJobId ? store.getMeta(explicitJobId) : store.queryRuns({ conversationId, limit: 1 })[0];
+  if (explicitJobId && !meta) { console.error(`Job "${explicitJobId}" not found`); return 1; }
+  if (meta && conversationId && meta.conversation_id !== conversationId) {
+    console.error("The selected job belongs to another conversation"); return 1;
+  }
+  const binding = conversationId ? bindings.get(conversationId) : meta?.conversation_id ? bindings.get(meta.conversation_id) : undefined;
+  const target = explicitJobId ? meta : binding ?? meta;
+  if (!target?.session_id) { console.error("No paired worker session found for takeover"); return 1; }
+  const running = store.listRuns(Infinity).find((job) => job.status === "running" &&
+    (job.job_id === meta?.job_id || job.cwd === target.cwd ||
+      (job.worker === target.worker && job.session_id === target.session_id)));
+  if (running) {
+    console.error(`Job ${running.job_id} is still running. Wait with worker_wait or cancel with worker_cancel before takeover; no second worker was started.`);
+    return 1;
+  }
+  const command = registry.get(target.worker).takeoverCommand(target.session_id, target.cwd);
+  if (!command) { console.error(`Worker "${target.worker}" has no takeover command configured`); return 1; }
+  console.log(command);
   return 0;
 }
 
@@ -213,7 +278,7 @@ function printWatchFooter(meta: JobMeta, useColor: boolean, registry: DriverRegi
   if (meta.session_id) {
     let command: string | undefined;
     try {
-      command = registry.get(meta.worker).takeoverCommand(meta.session_id);
+      command = registry.get(meta.worker).takeoverCommand(meta.session_id, meta.cwd);
     } catch {
       // Historical jobs may refer to a driver that is no longer configured.
     }

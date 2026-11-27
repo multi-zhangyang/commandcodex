@@ -1,4 +1,5 @@
-export type PermissionMode = "inherit" | "read-only" | "bypass";
+export type PermissionMode = "inherit" | "read-only" | "workspace-write" | "bypass";
+export type BindingOrigin = "conversation" | "cwd";
 
 export type JobStatus =
   | "running"
@@ -55,6 +56,8 @@ export interface GitEvidence {
   is_git_repo: boolean;
   branch?: string;
   changed_files: string[];
+  /** Net file changes between the pre-turn and post-turn workspace snapshots. */
+  turn_changed_files?: string[];
   diff_stat: string;
   error?: string;
 }
@@ -66,6 +69,8 @@ export interface SessionBinding {
   cwd: string;
   turn_count: number;
   last_job_id: string;
+  latest_job_id?: string;
+  last_permission_mode?: PermissionMode;
   last_git_fingerprint?: string;
   last_git_files?: string[];
   created_at: string;
@@ -79,6 +84,8 @@ export interface JobMeta {
   cwd: string;
   status: JobStatus;
   permission_mode: PermissionMode;
+  binding_origin?: BindingOrigin;
+  timeline_sequence?: number;
   model?: string;
   conversation_id?: string;
   session_id?: string;
@@ -94,6 +101,10 @@ export interface JobMeta {
   error?: string;
   usage?: TokenUsage;
   pid?: number;
+  pgid?: number;
+  owner_pid?: number;
+  last_activity_at?: string;
+  current_activity?: string;
   logs_truncated?: boolean;
 }
 
@@ -103,6 +114,12 @@ export interface JobBrief {
   kind: JobKind;
   status: JobStatus;
   cwd: string;
+  permission_mode?: PermissionMode;
+  binding_origin?: BindingOrigin;
+  timeline_sequence?: number;
+  last_activity_at?: string;
+  idle_seconds?: number;
+  current_activity?: string;
   conversation_id?: string;
   session_id?: string;
   parent_job_id?: string;
@@ -145,6 +162,7 @@ export interface DriverExitResult {
 }
 
 export interface DriverCallbacks {
+  onActivity?: () => void;
   onSpawned?: (pid: number | undefined) => void;
   onStdoutLine: (line: string) => void;
   onStderrChunk: (chunk: string) => void;
@@ -176,7 +194,7 @@ export interface WorkerDriver {
   sanitizeReadOnlyArgs?: (args: string[]) => string[];
   start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle;
   checkHealth(env?: NodeJS.ProcessEnv): Promise<DriverHealth>;
-  takeoverCommand(sessionId: string): string;
+  takeoverCommand(sessionId: string, cwd?: string): string;
 }
 
 export interface AppConfig {

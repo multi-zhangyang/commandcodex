@@ -1,147 +1,149 @@
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import { promisify } from "node:util";
 import type { GitEvidence } from "../types.js";
 
 const execFileAsync = promisify(execFile);
-const GIT_TIMEOUT_MS = 5000;
-const MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 
-async function runGit(
-  cwd: string,
-  args: string[],
-): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+async function runGit(cwd: string, args: string[]) {
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
-      cwd,
-      timeout: GIT_TIMEOUT_MS,
-      maxBuffer: MAX_BUFFER_BYTES,
+      cwd, timeout: 5000, maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     });
-    return { ok: true, stdout, stderr };
+    return { ok: true, stdout, stderr, error: undefined as string | undefined };
   } catch (err) {
-    const rec = err as { stdout?: string; stderr?: string; message?: string };
-    return {
-      ok: false,
-      stdout: rec.stdout ?? "",
-      stderr: rec.stderr ?? rec.message ?? "git error",
-    };
+    const result = err as { stdout?: string; stderr?: string; message?: string };
+    const stderr = result.stderr ?? "";
+    return { ok: false, stdout: result.stdout ?? "", stderr,
+      error: `git ${args.join(" ")}: ${stderr.trim() || result.message || "git error"}` };
   }
 }
 
-/**
- * Parse `git status --porcelain` lines into file paths without relying on worker claims.
- */
-function parseStatusFiles(porcelain: string): string[] {
-  const files: string[] = [];
-  for (const line of porcelain.split("\n")) {
-    if (!line.trim()) continue;
-    // Format: XY <path> or XY <old> -> <new>
-    const payload = line.slice(3).trim();
-    if (!payload) continue;
-    const renameIdx = payload.indexOf(" -> ");
-    files.push(renameIdx !== -1 ? payload.slice(renameIdx + 4) : payload);
+/** Porcelain v1 -z renames contain destination NUL source NUL, without arrow syntax. */
+export function parseStatusFiles(porcelain: string): string[] {
+  const entries = porcelain.split("\0");
+  const files = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.length < 4) continue;
+    files.add(entry.slice(3));
+    if (/[RC]/.test(entry.slice(0, 2))) i++;
   }
-  return files;
+  return [...files].sort();
 }
 
-/**
- * Independently inspect git state in `cwd`. Never throws on non-git directories.
- */
-export async function collectGitEvidence(cwd: string): Promise<GitEvidence> {
-  const probe = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (!probe.ok || probe.stdout.trim() !== "true") {
-    return {
-      is_git_repo: false,
-      changed_files: [],
-      diff_stat: "",
-    };
-  }
-
-  const [branchRes, statusRes] = await Promise.all([
-    runGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]),
-    runGit(cwd, ["status", "--porcelain"]),
-  ]);
-
-  let diffStatRes = await runGit(cwd, ["diff", "--stat", "HEAD"]);
-  if (!diffStatRes.ok) {
-    // Fallback for repositories with no initial commit yet.
-    diffStatRes = await runGit(cwd, ["diff", "--stat"]);
-  }
-
+async function probe(cwd: string) {
+  const result = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
   return {
-    is_git_repo: true,
-    branch: branchRes.ok ? branchRes.stdout.trim() : undefined,
-    changed_files: statusRes.ok ? parseStatusFiles(statusRes.stdout) : [],
-    diff_stat: diffStatRes.ok ? diffStatRes.stdout.trim() : "",
+    root: result.ok ? result.stdout.replace(/\r?\n$/, "") : undefined,
+    error: result.ok || /not a git repository/i.test(result.stderr) ? undefined : result.error,
   };
 }
 
-/**
- * Collect full git diff (truncated safely for context protection).
- */
-export async function collectFullDiff(
-  cwd: string,
-  maxChars = 20_000,
-): Promise<{ content: string; truncated: boolean }> {
-  const probe = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (!probe.ok || probe.stdout.trim() !== "true") {
-    return { content: "(not a git repository)", truncated: false };
-  }
-
-  let res = await runGit(cwd, ["diff", "HEAD"]);
-  if (!res.ok) {
-    res = await runGit(cwd, ["diff"]);
-  }
-  const statusRes = await runGit(cwd, ["status", "--short"]);
-  const header = statusRes.ok && statusRes.stdout.trim()
-    ? `# git status --short\n${statusRes.stdout.trim()}\n\n`
-    : "";
-  const body = res.stdout.trim() || "(no tracked diff)";
-  const combined = `${header}${body}`;
-
-  if (combined.length <= maxChars) {
-    return { content: combined, truncated: false };
-  }
-  return {
-    content: combined.slice(0, maxChars),
-    truncated: true,
-  };
-}
-
-export interface GitFingerprint {
-  fingerprint: string;
-  files: string[];
+export interface WorkspaceSnapshot {
+  is_git_repo: boolean;
+  root?: string;
+  files: Record<string, string>;
   head?: string;
+  status?: string;
+  error?: string;
 }
 
-/**
- * Compute a lightweight fingerprint of HEAD + working-tree status to detect workspace drift
- * between paired worker turns. Returns undefined outside a git repository.
- */
-export async function collectGitFingerprint(
-  cwd: string,
-): Promise<GitFingerprint | undefined> {
-  const probe = await runGit(cwd, ["rev-parse", "--is-inside-work-tree"]);
-  if (!probe.ok || probe.stdout.trim() !== "true") {
-    return undefined;
+async function fileState(root: string, file: string): Promise<string> {
+  const absolute = path.join(root, file);
+  try {
+    const stat = await fs.promises.lstat(absolute);
+    const mode = stat.mode.toString(8);
+    if (stat.isSymbolicLink()) return `link:${mode}:${await fs.promises.readlink(absolute)}`;
+    if (!stat.isFile()) return `other:${mode}`;
+    const hash = crypto.createHash("sha256");
+    for await (const chunk of fs.createReadStream(absolute)) hash.update(chunk);
+    return `file:${mode}:${hash.digest("hex")}`;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
+    throw new Error(`Cannot snapshot ${JSON.stringify(file)}: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
 
-  const [headRes, statusRes] = await Promise.all([
-    runGit(cwd, ["rev-parse", "--short", "HEAD"]),
-    runGit(cwd, ["status", "--porcelain"]),
+/** Hash tracked and nonignored untracked files, including already dirty files. */
+export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSnapshot> {
+  const { root, error } = await probe(cwd);
+  const snapshot: WorkspaceSnapshot = { is_git_repo: Boolean(root), root, files: Object.create(null), error };
+  if (!root) return snapshot;
+  const [listed, status, head] = await Promise.all([
+    runGit(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]),
+    runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+    runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]),
   ]);
+  snapshot.status = status.ok ? status.stdout : undefined;
+  snapshot.head = head.ok ? head.stdout.trim() : undefined;
+  const errors = [listed.error, status.error].filter((value): value is string => Boolean(value));
+  // A missing HEAD is normal before the first commit; other Git failures are not.
+  if (!head.ok && head.stderr.trim()) errors.push(head.error!);
+  if (listed.ok) {
+    const files = [...new Set(listed.stdout.split("\0").filter(Boolean))].sort();
+    for (let i = 0; i < files.length; i += 16) {
+      await Promise.all(files.slice(i, i + 16).map(async (file) => {
+        try { snapshot.files[file] = await fileState(root, file); }
+        catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
+      }));
+    }
+  }
+  snapshot.error = errors.length ? errors.join("; ") : undefined;
+  return snapshot;
+}
 
-  const head = headRes.ok ? headRes.stdout.trim() : "unborn";
-  const porcelain = statusRes.ok ? statusRes.stdout : "";
-  const fingerprint = crypto
-    .createHash("sha256")
-    .update(`${head}\n${porcelain}`)
-    .digest("hex")
-    .slice(0, 16);
+export function workspaceDelta(before: WorkspaceSnapshot, after: WorkspaceSnapshot): string[] | undefined {
+  if (!before.is_git_repo || !after.is_git_repo || before.error || after.error || before.root !== after.root) return undefined;
+  return [...new Set([...Object.keys(before.files), ...Object.keys(after.files)])]
+    .filter((file) => (before.files[file] ?? "missing") !== (after.files[file] ?? "missing"))
+    .sort();
+}
 
+export async function collectGitEvidence(cwd: string): Promise<GitEvidence> {
+  const { root, error } = await probe(cwd);
+  if (!root) return { is_git_repo: false, changed_files: [], diff_stat: "", error };
+  const [branch, status, head] = await Promise.all([
+    runGit(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]),
+    runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+    runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]),
+  ]);
+  const diff = await runGit(root, head.ok ? ["diff", "--stat", "HEAD", "--"] : ["diff", "--stat", "--cached", "--"]);
+  const errors = [status.error, diff.error, !head.ok && head.stderr.trim() ? head.error : undefined,
+    !branch.ok && branch.stderr.trim() ? branch.error : undefined].filter(Boolean);
   return {
-    fingerprint,
-    files: parseStatusFiles(porcelain),
-    head,
+    is_git_repo: true, branch: branch.ok ? branch.stdout.trim() : "HEAD",
+    changed_files: status.ok ? parseStatusFiles(status.stdout) : [], diff_stat: diff.stdout.trim(),
+    error: errors.length ? errors.join("; ") : undefined,
   };
+}
+
+/** The live diff is distinct from persisted historical turn_changed_files. */
+export async function collectFullDiff(cwd: string, maxChars = 20_000) {
+  const { root, error } = await probe(cwd);
+  if (!root) return { content: error ?? "(not a git repository)", truncated: false, error };
+  const head = await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  const diff = await runGit(root, head.ok ? ["diff", "HEAD", "--"] : ["diff", "--cached", "--"]);
+  const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  const failures = [diff.error, status.error].filter(Boolean).join("; ") || undefined;
+  const header = status.ok ? parseStatusFiles(status.stdout).map((file) => JSON.stringify(file)).join("\n") : "";
+  const content = `${header ? `# live workspace changed files\n${header}\n\n` : ""}${diff.stdout.trim() || "(no tracked diff)"}${failures ? `\n[git error] ${failures}` : ""}`;
+  return { content: content.slice(0, maxChars), truncated: content.length > maxChars, error: failures };
+}
+
+export interface GitFingerprint { fingerprint: string; files: string[]; head?: string }
+
+export function fingerprintSnapshot(snapshot: WorkspaceSnapshot): GitFingerprint | undefined {
+  if (snapshot.error) throw new Error(snapshot.error);
+  if (!snapshot.is_git_repo) return undefined;
+  const hash = crypto.createHash("sha256").update(`${snapshot.head ?? "unborn"}\0${snapshot.status ?? ""}`);
+  for (const name of Object.keys(snapshot.files).sort()) hash.update(JSON.stringify([name, snapshot.files[name]]));
+  return { fingerprint: hash.digest("hex").slice(0, 16), files: parseStatusFiles(snapshot.status ?? ""), head: snapshot.head };
+}
+
+export async function collectGitFingerprint(cwd: string): Promise<GitFingerprint | undefined> {
+  return fingerprintSnapshot(await collectWorkspaceSnapshot(cwd));
 }

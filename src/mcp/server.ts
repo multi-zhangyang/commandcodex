@@ -28,10 +28,10 @@ function errResult(err: unknown) {
 }
 
 const permissionModeSchema = z
-  .enum(["inherit", "read-only", "bypass"])
+  .enum(["inherit", "read-only", "workspace-write", "bypass"])
   .optional()
   .describe(
-    "Permission preset: 'inherit' (default, respects ~/.codex/config.toml), 'read-only', or 'bypass'.",
+    "Permission preset: 'inherit' (default, respects ~/.codex/config.toml), 'read-only', 'workspace-write' (explicit writable sandbox, including after read-only resume), or 'bypass'.",
   );
 
 /**
@@ -41,7 +41,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "0.3.0",
+    version: "0.4.0",
   });
 
   server.tool(
@@ -133,6 +133,8 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       worker: z.string().optional().describe("Worker driver name (default: 'codex')."),
       model: z.string().optional().describe("Optional model override."),
       extra_args: z.array(z.string()).optional().describe("Optional pass-through CLI flags."),
+      timeout_seconds: z.number().min(10).max(7200).optional()
+        .describe("Hard execution timeout in seconds (default 900)."),
       wait_seconds: z
         .number()
         .min(0)
@@ -153,6 +155,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           model: args.model,
           extraArgs: args.extra_args,
           waitSeconds: args.wait_seconds,
+          timeoutSeconds: args.timeout_seconds,
         });
         return okResult(brief);
       } catch (err) {
@@ -166,8 +169,8 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     "Inspect, reset, or manually bind the 1:1 Antigravity conversation <-> worker session mapping.",
     {
       action: z
-        .enum(["get", "reset", "bind", "list"])
-        .describe("'get' current binding, 'reset' to unbind and start fresh next turn, 'bind' an existing session_id, or 'list' all bindings."),
+        .enum(["get", "reset", "bind", "list", "history"])
+        .describe("'get' current binding, 'reset' to unbind and start fresh next turn, 'bind' an existing session_id, 'list' all bindings, or 'history' for paginated conversation turns (including reviews and prior sessions)."),
       conversation_id: z
         .string()
         .optional()
@@ -181,11 +184,15 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .optional()
         .describe("Workspace directory path (required when action='bind', optional fallback for 'get'/'reset')."),
       worker: z.string().optional().describe("Worker driver name (default: 'codex')."),
+      limit: z.number().int().min(1).max(200).optional().describe("History page size (default 20)."),
+      offset: z.number().int().min(0).optional().describe("History offset, newest first (default 0)."),
     },
     async (args) => {
       try {
         const res = jobManager.session({
           action: args.action,
+          limit: args.limit,
+          offset: args.offset,
           conversationId: args.conversation_id,
           sessionId: args.session_id,
           cwd: args.cwd,
@@ -342,6 +349,8 @@ export async function runMcpStdioServer(jobManager: JobManager): Promise<void> {
 
   process.on("SIGINT", () => void shutdown());
   process.on("SIGTERM", () => void shutdown());
+  process.stdin.once("end", () => void shutdown());
+  process.stdin.once("close", () => void shutdown());
 
   await server.connect(transport);
 }

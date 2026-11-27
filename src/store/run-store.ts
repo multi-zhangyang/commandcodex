@@ -3,6 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { InspectSection, JobBrief, JobMeta } from "../types.js";
+import { withFileLock } from "./file-lock.js";
+
+export interface RunQuery {
+  conversationId?: string;
+  worker?: string;
+  sessionId?: string;
+  limit?: number;
+  offset?: number;
+}
 
 const DEFAULT_INSPECT_MAX_CHARS = 12_000;
 
@@ -87,6 +96,9 @@ export class RunStore {
   }
 
   runDir(jobId: string): string {
+    if (!jobId || jobId === "." || jobId === ".." || path.basename(jobId) !== jobId) {
+      throw new Error("Invalid job_id");
+    }
     const safeId = path.basename(jobId);
     return path.join(this.runsDir, safeId);
   }
@@ -106,6 +118,18 @@ export class RunStore {
 
   createRun(meta: JobMeta, prompt: string): void {
     this.ensureReady();
+    meta.timeline_sequence = withFileLock(path.join(this.runsDir, ".sequence.lock"), () => {
+      const file = path.join(this.runsDir, ".sequence");
+      let previous = 0;
+      try {
+        previous = Number(fs.readFileSync(file, "utf8"));
+        if (!Number.isSafeInteger(previous) || previous < 0) throw new Error("Invalid timeline sequence");
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      }
+      writeFileAtomic(file, String(previous + 1));
+      return previous + 1;
+    });
     const dir = this.runDir(meta.job_id);
     fs.mkdirSync(dir, { recursive: true });
     this.writeMeta(meta);
@@ -223,41 +247,36 @@ export class RunStore {
   }
 
   listRuns(limit = 20): JobMeta[] {
+    return this.queryRuns({ limit });
+  }
+
+  queryRuns(query: RunQuery = {}): JobMeta[] {
     if (!fs.existsSync(this.runsDir)) return [];
     const entries = fs.readdirSync(this.runsDir, { withFileTypes: true });
     const metas: JobMeta[] = [];
 
-    // Directory names start with YYYYMMDD-HHmmss-, so descending sort gives newest first.
     const dirs = entries
       .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-      .sort((a, b) => b.localeCompare(a));
+      .map((e) => e.name);
 
     for (const dirName of dirs) {
       const meta = this.getMeta(dirName);
-      if (meta) {
+      if (meta && typeof meta.created_at === "string" &&
+          (query.conversationId === undefined || meta.conversation_id === query.conversationId) &&
+          (query.worker === undefined || meta.worker === query.worker) &&
+          (query.sessionId === undefined || meta.session_id === query.sessionId)) {
         metas.push(meta);
-        if (metas.length >= limit) break;
       }
     }
-    return metas;
+    metas.sort((a, b) => b.created_at.localeCompare(a.created_at) ||
+      (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0) ||
+      b.job_id.localeCompare(a.job_id));
+    const offset = Math.max(0, query.offset ?? 0);
+    return metas.slice(offset, offset + Math.max(0, query.limit ?? 20));
   }
 
   findLatestBySessionId(sessionId: string): JobMeta | undefined {
-    if (!fs.existsSync(this.runsDir)) return undefined;
-    const dirs = fs
-      .readdirSync(this.runsDir, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-      .sort((a, b) => b.localeCompare(a));
-
-    for (const dirName of dirs) {
-      const meta = this.getMeta(dirName);
-      if (meta?.session_id === sessionId) {
-        return meta;
-      }
-    }
-    return undefined;
+    return this.queryRuns({ sessionId, limit: 1 })[0];
   }
 
   readArtifact(
