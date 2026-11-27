@@ -24,6 +24,22 @@ function asRecord(val: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
+function safeToString(val: unknown): string {
+  if (typeof val === "string") return val;
+  if (
+    typeof val === "number" ||
+    typeof val === "boolean" ||
+    typeof val === "bigint"
+  ) {
+    return `${val}`;
+  }
+  try {
+    return JSON.stringify(val) ?? "";
+  } catch {
+    return "[unprintable]";
+  }
+}
+
 function asString(val: unknown): string | undefined {
   return typeof val === "string" && val.length > 0 ? val : undefined;
 }
@@ -244,12 +260,15 @@ export class JsonlStreamParser {
     ) {
       const command =
         asString(item.command) ??
-        (Array.isArray(item.cmd) ? item.cmd.map(String).join(" ") : undefined) ??
+        (Array.isArray(item.cmd) ? item.cmd.map(safeToString).join(" ") : undefined) ??
         asString(item.aggregated_output);
       const exitCode = asNumber(item.exit_code);
       if (command && (eventType === "item.completed" || eventType === "item.started" || !eventType.startsWith("item.updated"))) {
+        const compactCmd = command.replace(/\s+/g, " ").trim();
+        const clippedCmd =
+          compactCmd.length > 180 ? `${compactCmd.slice(0, 177)}...` : compactCmd;
         const label =
-          exitCode !== undefined ? `${command} (exit ${exitCode})` : command;
+          exitCode !== undefined ? `${clippedCmd} (exit ${exitCode})` : clippedCmd;
         pushUniqueBounded(this.commandsRun, label, MAX_COMMANDS);
         pushBounded(this.recentActivity, `cmd: ${label.slice(0, 140)}`, MAX_ACTIVITY);
       }

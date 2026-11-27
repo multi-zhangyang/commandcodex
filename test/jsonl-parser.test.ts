@@ -94,4 +94,13 @@ test("JsonlStreamParser tolerates malformed lines and unknown future schemas", (
   assert.equal(snap.lastAgentMessage, "Final summary from future CLI");
   assert.deepEqual(snap.errors, ["rate limit reached"]);
   assert.ok(snap.rawTailLines.includes("WARNING: experimental feature enabled"));
+
+  const malformedCmdEvents = parser.push(
+    `${JSON.stringify({
+      type: "item.completed",
+      item: { type: "command", cmd: ["echo", { toString: null }] },
+    })}\n`,
+  );
+  assert.equal(malformedCmdEvents.length, 1);
+  assert.equal(malformedCmdEvents[0].kind, "command");
 });

@@ -24,11 +24,127 @@ function permissionArgs(mode: PermissionMode): string[] {
   }
 }
 
+const READ_ONLY_FORBIDDEN_FLAGS = new Set([
+  "--dangerously-bypass-approvals-and-sandbox",
+  "--yolo",
+  "--approve-for-me",
+  "--full-auto",
+]);
+
+function isNonReadOnlySandboxValue(rawValue: string): boolean {
+  const normalized = rawValue.trim().replace(/^["']|["']$/g, "");
+  return normalized !== "read-only";
+}
+
+/**
+ * Inspect extraArgs and identify indices/reasons that violate read-only isolation.
+ */
+function scanUnsafeReadOnlyIndices(extraArgs: string[]): {
+  unsafeIndices: Set<number>;
+  reason?: string;
+} {
+  const unsafeIndices = new Set<number>();
+  let reason: string | undefined;
+
+  const mark = (msg: string, ...indices: number[]) => {
+    if (!reason) reason = msg;
+    for (const idx of indices) unsafeIndices.add(idx);
+  };
+
+  for (let i = 0; i < extraArgs.length; i++) {
+    const arg = extraArgs[i];
+    if (READ_ONLY_FORBIDDEN_FLAGS.has(arg)) {
+      mark(`Flag "${arg}" is forbidden in read-only mode`, i);
+      continue;
+    }
+
+    if (arg === "-s" || arg === "--sandbox") {
+      const next = extraArgs[i + 1];
+      if (!next || isNonReadOnlySandboxValue(next)) {
+        mark(`Sandbox flag "${arg} ${next ?? ""}" is not read-only`, i, ...(next ? [i + 1] : []));
+      }
+      if (next) i++;
+      continue;
+    }
+
+    if (arg.startsWith("-s") && arg.length > 2) {
+      const val = arg.startsWith("-s=") ? arg.slice(3) : arg.slice(2);
+      if (isNonReadOnlySandboxValue(val)) {
+        mark(`Sandbox flag "${arg}" is not read-only`, i);
+      }
+      continue;
+    }
+
+    if (arg.startsWith("--sandbox=")) {
+      const val = arg.slice("--sandbox=".length);
+      if (isNonReadOnlySandboxValue(val)) {
+        mark(`Sandbox flag "${arg}" is not read-only`, i);
+      }
+      continue;
+    }
+
+    if (arg === "-c" || arg === "--config") {
+      const next = extraArgs[i + 1];
+      if (next && /^\s*sandbox_mode\s*=/.test(next)) {
+        const val = next.slice(next.indexOf("=") + 1);
+        if (isNonReadOnlySandboxValue(val)) {
+          mark(`Config override "${next}" overrides read-only sandbox_mode`, i, i + 1);
+        }
+      }
+      if (next) i++;
+      continue;
+    }
+
+    if (arg.startsWith("-c") && arg.length > 2) {
+      const expr = arg.startsWith("-c=") ? arg.slice(3) : arg.slice(2);
+      if (/^\s*sandbox_mode\s*=/.test(expr)) {
+        const val = expr.slice(expr.indexOf("=") + 1);
+        if (isNonReadOnlySandboxValue(val)) {
+          mark(`Config override "${arg}" overrides read-only sandbox_mode`, i);
+        }
+      }
+      continue;
+    }
+
+    if (arg.startsWith("--config=")) {
+      const expr = arg.slice("--config=".length);
+      if (/^\s*sandbox_mode\s*=/.test(expr)) {
+        const val = expr.slice(expr.indexOf("=") + 1);
+        if (isNonReadOnlySandboxValue(val)) {
+          mark(`Config override "${arg}" overrides read-only sandbox_mode`, i);
+        }
+      }
+    }
+  }
+
+  return { unsafeIndices, reason };
+}
+
+/**
+ * Strip sandbox/bypass overrides from inherited global extraArgs when running read-only review.
+ */
+export function filterReadOnlySafeArgs(extraArgs: string[]): string[] {
+  const { unsafeIndices } = scanUnsafeReadOnlyIndices(extraArgs);
+  if (unsafeIndices.size === 0) return extraArgs;
+  return extraArgs.filter((_, idx) => !unsafeIndices.has(idx));
+}
+
+function assertReadOnlySafeExtraArgs(extraArgs: string[]): void {
+  const { reason } = scanUnsafeReadOnlyIndices(extraArgs);
+  if (reason) {
+    throw new Error(`Refusing unsafe extra_args in read-only mode: ${reason}`);
+  }
+}
+
 /**
  * Build minimal, version-resilient Codex CLI arguments.
  * Only targets `codex exec` and `codex exec resume`, passing cwd via spawn and prompt via stdin (`-`).
  */
 export function buildCodexArgs(req: WorkerRunRequest): string[] {
+  if (req.permissionMode === "read-only" && req.extraArgs.length > 0) {
+    assertReadOnlySafeExtraArgs(req.extraArgs);
+  }
+
   const args: string[] = ["exec"];
   const isFollowup = req.kind === "followup";
 
@@ -45,11 +161,12 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
     args.push("-m", req.model);
   }
 
-  args.push(...permissionArgs(req.permissionMode));
-
+  // Place extraArgs before permissionArgs so explicit permissionMode takes final precedence.
   if (req.extraArgs.length > 0) {
     args.push(...req.extraArgs);
   }
+
+  args.push(...permissionArgs(req.permissionMode));
 
   if (isFollowup && req.sessionId) {
     args.push(req.sessionId);
@@ -61,32 +178,44 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
 }
 
 /**
- * Terminate a child process group cleanly (SIGTERM -> 3s SIGKILL fallback).
+ * Send SIGKILL immediately to the child process group (fallback to single pid).
  */
-export function killProcessGroup(pid: number | undefined): void {
+export function forceKillProcessGroup(pid: number | undefined): void {
   if (!pid || pid <= 0) return;
+  try {
+    process.kill(-pid, "SIGKILL");
+  } catch {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // Process already gone.
+    }
+  }
+}
+
+/**
+ * Terminate a child process group cleanly (SIGTERM -> graceMs SIGKILL fallback).
+ */
+export function killProcessGroup(
+  pid: number | undefined,
+  graceMs = 3000,
+): NodeJS.Timeout | undefined {
+  if (!pid || pid <= 0) return undefined;
   try {
     process.kill(-pid, "SIGTERM");
   } catch {
     try {
       process.kill(pid, "SIGTERM");
     } catch {
-      return;
+      return undefined;
     }
   }
 
   const timer = setTimeout(() => {
-    try {
-      process.kill(-pid, "SIGKILL");
-    } catch {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // Process already gone.
-      }
-    }
-  }, 3000);
+    forceKillProcessGroup(pid);
+  }, Math.max(50, graceMs));
   timer.unref();
+  return timer;
 }
 
 /**
@@ -162,9 +291,21 @@ export class CodexExecDriver implements WorkerDriver {
     child.stdin.write(req.prompt);
     child.stdin.end();
 
+    let killTimer: NodeJS.Timeout | undefined;
+
     return {
       pid: child.pid,
-      cancel: () => killProcessGroup(child.pid),
+      cancel: (graceMs?: number) => {
+        if (killTimer) clearTimeout(killTimer);
+        killTimer = killProcessGroup(child.pid, graceMs);
+      },
+      forceKill: () => {
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = undefined;
+        }
+        forceKillProcessGroup(child.pid);
+      },
     };
   }
 

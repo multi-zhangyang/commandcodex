@@ -142,7 +142,8 @@ export interface DriverCallbacks {
 
 export interface WorkerHandle {
   readonly pid: number | undefined;
-  cancel: () => void;
+  cancel: (graceMs?: number) => void;
+  forceKill?: () => void;
 }
 
 export interface DriverHealth {

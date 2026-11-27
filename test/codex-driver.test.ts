@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildCodexArgs } from "../src/drivers/codex.js";
+import { buildCodexArgs, filterReadOnlySafeArgs } from "../src/drivers/codex.js";
 import type { WorkerRunRequest } from "../src/types.js";
 
 function makeReq(overrides: Partial<WorkerRunRequest> = {}): WorkerRunRequest {
@@ -46,11 +46,11 @@ test("buildCodexArgs handles read-only, bypass, model, and extra_args", () => {
     "--json",
     "-m",
     "o3",
+    "--skip-git-repo-check",
     "-c",
     'sandbox_mode="read-only"',
     "-c",
     'approval_policy="never"',
-    "--skip-git-repo-check",
     "-",
   ]);
   assertNoForbiddenFlags(readOnly);
@@ -83,11 +83,11 @@ test("buildCodexArgs emits valid resume args for followup", () => {
     "resume",
     "--json",
     "-c",
+    "foo=true",
+    "-c",
     'sandbox_mode="read-only"',
     "-c",
     'approval_policy="never"',
-    "-c",
-    "foo=true",
     "0199a213-81c0-7800-8aa1-bbab2a035a53",
     "-",
   ]);
@@ -99,4 +99,79 @@ test("buildCodexArgs throws if followup lacks sessionId", () => {
     () => buildCodexArgs(makeReq({ kind: "followup", sessionId: undefined })),
     /sessionId/i,
   );
+});
+
+test("buildCodexArgs rejects unsafe extraArgs in read-only mode and filterReadOnlySafeArgs strips them", () => {
+  assert.throws(
+    () =>
+      buildCodexArgs(
+        makeReq({
+          kind: "review",
+          permissionMode: "read-only",
+          extraArgs: ["--dangerously-bypass-approvals-and-sandbox"],
+        }),
+      ),
+    /read-only/i,
+  );
+
+  assert.throws(
+    () =>
+      buildCodexArgs(
+        makeReq({
+          kind: "review",
+          permissionMode: "read-only",
+          extraArgs: ["-c", 'sandbox_mode="workspace-write"'],
+        }),
+      ),
+    /read-only/i,
+  );
+
+  assert.deepEqual(
+    filterReadOnlySafeArgs([
+      "--skip-git-repo-check",
+      "--dangerously-bypass-approvals-and-sandbox",
+      "-sdanger-full-access",
+      '-csandbox_mode="workspace-write"',
+      "-c",
+      'sandbox_mode="workspace-write"',
+      "-sread-only",
+      "-c",
+      "foo=1",
+    ]),
+    ["--skip-git-repo-check", "-sread-only", "-c", "foo=1"],
+  );
+
+  assert.throws(
+    () =>
+      buildCodexArgs(
+        makeReq({
+          kind: "review",
+          permissionMode: "read-only",
+          extraArgs: ["-sdanger-full-access"],
+        }),
+      ),
+    /read-only/i,
+  );
+
+  assert.throws(
+    () =>
+      buildCodexArgs(
+        makeReq({
+          kind: "review",
+          permissionMode: "read-only",
+          extraArgs: ['-csandbox_mode="workspace-write"'],
+        }),
+      ),
+    /read-only/i,
+  );
+
+  // Explicit read-only compact flags remain allowed.
+  const allowedCompact = buildCodexArgs(
+    makeReq({
+      kind: "review",
+      permissionMode: "read-only",
+      extraArgs: ["-sread-only", '-csandbox_mode="read-only"'],
+    }),
+  );
+  assert.ok(allowedCompact.includes("-sread-only"));
 });

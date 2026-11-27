@@ -31,6 +31,11 @@ process.stdin.on("end", async () => {
     setInterval(() => {}, 1000);
     return;
   }
+  if (input.includes("[IGNORE_SIGTERM]")) {
+    process.on("SIGTERM", () => {});
+    setInterval(() => {}, 1000);
+    return;
+  }
 
   console.log(JSON.stringify({
     type: "item.completed",
@@ -194,6 +199,170 @@ test("JobManager persists session across restart, enforces circuit breaker, and 
     assert.equal(forced.status, "completed");
     assert.equal(forced.rework_round, 3);
     assert.equal(forced.last_message, "RESUMED:forced round 3");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("JobManager preserves write lock ownership across concurrent writers", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-lock-"));
+  try {
+    const { manager, repoDir } = setupManager(tmpDir);
+
+    const jobA = await manager.delegate({
+      task: "[SLOW] writer A",
+      cwd: repoDir,
+      waitSeconds: 0,
+    });
+    const jobB = await manager.delegate({
+      task: "fast writer B",
+      cwd: repoDir,
+      allowConcurrent: true,
+      waitSeconds: 5,
+    });
+    assert.equal(jobB.status, "completed");
+
+    // Job A is still running, so a third writer without allowConcurrent must still be blocked.
+    await assert.rejects(
+      () => manager.delegate({ task: "writer C", cwd: repoDir }),
+      /Write lock active/,
+    );
+
+    const finishedA = await manager.wait(jobA.job_id, 5);
+    assert.equal(finishedA.status, "completed");
+
+    // Once A finishes too, the lock is released and a new writer succeeds.
+    const jobD = await manager.delegate({ task: "writer D", cwd: repoDir });
+    assert.equal(jobD.status, "completed");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("JobManager handles finalization I/O errors without unhandled rejection or lock leaks", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-ioerr-"));
+  try {
+    const { manager, store, repoDir } = setupManager(tmpDir);
+    let unhandled: unknown;
+    const onUnhandled = (err: unknown) => {
+      unhandled = err;
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    const origWriteSummary = store.writeSummary.bind(store);
+    store.writeSummary = () => {
+      throw new Error("simulated ENOSPC");
+    };
+
+    try {
+      const brief = await manager.delegate({
+        task: "write fails at summary",
+        cwd: repoDir,
+        waitSeconds: 5,
+      });
+      assert.equal(brief.status, "completed");
+      assert.match(brief.error ?? "", /simulated ENOSPC/);
+      assert.equal(unhandled, undefined);
+
+      store.writeSummary = origWriteSummary;
+      const nextBrief = await manager.delegate({
+        task: "next job after io failure",
+        cwd: repoDir,
+      });
+      assert.equal(nextBrief.status, "completed");
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("JobManager rolls back state and write lock if driver.start throws synchronously", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-syncerr-"));
+  try {
+    const { manager, repoDir } = setupManager(tmpDir);
+
+    await assert.rejects(
+      () =>
+        manager.delegate({
+          task: "bad arg",
+          cwd: repoDir,
+          extraArgs: ["\0"],
+        }),
+      /null bytes/,
+    );
+
+    // Directory must not be wedged after synchronous spawn error.
+    const next = await manager.delegate({
+      task: "valid follow-up",
+      cwd: repoDir,
+    });
+    assert.equal(next.status, "completed");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("JobManager shutdown escalates to SIGKILL for SIGTERM-ignoring workers", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-shutdown-"));
+  try {
+    const { manager, repoDir } = setupManager(tmpDir);
+
+    const stubborn = await manager.delegate({
+      task: "[IGNORE_SIGTERM]",
+      cwd: repoDir,
+      waitSeconds: 0,
+    });
+    assert.equal(stubborn.status, "running");
+
+    await manager.shutdown(400);
+
+    const status = manager.status(stubborn.job_id);
+    assert.ok("status" in status);
+    assert.equal(status.status, "cancelled");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("JobManager shutdown invokes forceKill even if parent settled on SIGTERM", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-jm-grandchild-"));
+  try {
+    const runsDir = path.join(tmpDir, "runs");
+    const repoDir = path.join(tmpDir, "repo");
+    fs.mkdirSync(repoDir, { recursive: true });
+    const config = makeConfig("mock", runsDir);
+    const store = new RunStore(runsDir);
+    const registry = new DriverRegistry();
+
+    let forceKillCalls = 0;
+    registry.register({
+      name: "codex",
+      takeoverCommand: (id) => `codex resume ${id}`,
+      checkHealth: async () => ({ ok: true, worker: "codex" }),
+      start: (_req, cb) => ({
+        pid: 999999,
+        cancel: () => {
+          // Simulate parent exiting right away while a grandchild might survive.
+          cb.onExit({ exitCode: null, signal: "SIGTERM" });
+        },
+        forceKill: () => {
+          forceKillCalls++;
+        },
+      }),
+    });
+
+    const manager = new JobManager(config, store, registry);
+    await manager.delegate({ task: "grandchild edge", cwd: repoDir, waitSeconds: 0 });
+    await manager.shutdown(200);
+    assert.equal(forceKillCalls, 1);
+
+    // Also verify cancel() followed immediately by shutdown() still force-kills the group.
+    const job2 = await manager.delegate({ task: "cancel then shutdown", cwd: repoDir, waitSeconds: 0 });
+    await manager.cancel(job2.job_id);
+    await manager.shutdown(200);
+    assert.equal(forceKillCalls, 2);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
