@@ -90,7 +90,7 @@ function parseUsage(raw: unknown): TokenUsage | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
   const input = asNumber(rec.input_tokens);
-  const cached = asNumber(rec.cached_input_tokens) ?? asNumber(rec.cache_read_input_tokens);
+  const cached = asNumber(rec.cached_input_tokens);
   const output = asNumber(rec.output_tokens);
   if (input === undefined && cached === undefined && output === undefined) {
     return undefined;
@@ -120,7 +120,6 @@ export class JsonlStreamParser {
   private turnFailed = false;
   private reconnectCount = 0;
   private lastReconnectError?: string;
-  private extraEvents: ParsedEvent[] = [];
 
   private captureReasoning(text: string, id?: string): void {
     const maxBytes = 128 * 1024;
@@ -146,7 +145,7 @@ export class JsonlStreamParser {
       const line = this.buffer.slice(0, idx).replace(/\r$/, "");
       this.buffer = this.buffer.slice(idx + 1);
       if (line.trim().length > 0) {
-        events.push(this.parseLine(line), ...this.extraEvents);
+        events.push(this.parseLine(line));
       }
       idx = this.buffer.indexOf("\n");
     }
@@ -157,11 +156,10 @@ export class JsonlStreamParser {
     const remaining = this.buffer.replace(/\r$/, "").trim();
     this.buffer = "";
     if (!remaining) return [];
-    return [this.parseLine(remaining), ...this.extraEvents];
+    return [this.parseLine(remaining)];
   }
 
   parseLine(line: string): ParsedEvent {
-    this.extraEvents = [];
     const timestamp = new Date().toISOString();
     pushBounded(this.rawTailLines, line, MAX_RAW_TAIL);
 
@@ -194,58 +192,6 @@ export class JsonlStreamParser {
     }
 
     const type = asString(obj.type) ?? "";
-
-    if (type === "system" && obj.subtype === "init") {
-      pushBounded(this.recentActivity, `session started: ${sessionId ?? ""}`, MAX_ACTIVITY);
-      return { kind: "thread_started", timestamp, sessionId, raw: obj };
-    }
-
-    const message = asRecord(obj.message);
-    if (type === "assistant" && Array.isArray(message?.content)) {
-      const messageUsage = parseUsage(message.usage);
-      if (messageUsage) this.usage = messageUsage;
-      const events: ParsedEvent[] = [];
-      const texts: string[] = [];
-      for (const [index, value] of message.content.entries()) {
-        const block = asRecord(value);
-        if (!block) continue;
-        let item: Record<string, unknown> | undefined;
-        if (block.type === "text" && typeof block.text === "string") {
-          texts.push(block.text);
-          item = { type: "agent_message", text: block.text };
-        } else if (block.type === "thinking" && typeof block.thinking === "string") {
-          item = { type: "reasoning", text: block.thinking, id: `${message.id ?? "claude"}:${index}` };
-        } else if (block.type === "tool_use") {
-          const input = asRecord(block.input);
-          if (block.name === "Bash" && typeof input?.command === "string") {
-            item = { type: "command_execution", command: input.command };
-          } else if (["Edit", "Write", "MultiEdit", "NotebookEdit"].includes(String(block.name))) {
-            item = { type: "file_change", path: input?.file_path ?? input?.path };
-          }
-        }
-        if (item) {
-          const event = this.parseItemEvent(block.type === "tool_use" ? "item.started" : "item.completed", { item }, timestamp);
-          events.push({ ...event, sessionId, usage: messageUsage, raw: obj });
-        }
-      }
-      if (texts.length) this.lastAgentMessage = texts.join("\n");
-      this.extraEvents = events.slice(1);
-      return events[0] ?? { kind: "unknown", timestamp, sessionId, usage: messageUsage, raw: obj };
-    }
-
-    if (type === "result") {
-      if (!this.lastAgentMessage && typeof obj.result === "string") this.lastAgentMessage = obj.result;
-      if (obj.is_error === true || String(obj.subtype).startsWith("error_")) {
-        this.turnFailed = true;
-        const text = (Array.isArray(obj.errors) ? obj.errors.map(safeToString).join("\n") : "") ||
-          asString(obj.result) || `Claude result: ${obj.subtype ?? "error"}`;
-        pushBounded(this.errors, text, MAX_ERRORS);
-        pushBounded(this.recentActivity, `error: ${text}`, MAX_ACTIVITY);
-        return { kind: "turn_failed", timestamp, sessionId, usage, text, raw: obj };
-      }
-      pushBounded(this.recentActivity, "turn completed", MAX_ACTIVITY);
-      return { kind: "turn_completed", timestamp, sessionId, usage, raw: obj };
-    }
 
     if (type === "thread.started" || type === "session.started") {
       pushBounded(

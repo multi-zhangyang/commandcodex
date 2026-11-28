@@ -11,16 +11,16 @@ import { BindingStore } from "./store/binding-store.js";
 import { RunStore } from "./store/run-store.js";
 
 function printHelp(): void {
-  console.error(`commandcodex — Antigravity 1:1 paired CLI supervisor & live spectator
+  console.error(`commandcodex — Antigravity ⇄ Codex CLI 1:1 pairing
 
 Usage:
   commandcodex [mcp]             Start the MCP stdio server (default)
-  commandcodex install [...]     Install the Antigravity plugin (forwards installer flags)
+  commandcodex install [...]     Install the Antigravity plugin; install --help lists flags
   commandcodex watch [job_id] [--conversation <id>] [--once] [--bell]
                                 Follow one conversation; --once stops after one turn
   commandcodex takeover [job_id] [--conversation <id>]
                                 Print a safe human handoff command
-  commandcodex history [--conversation <id>] [--limit N] [--json]
+  commandcodex history [--conversation <id>] [--limit N] [--offset N] [--json]
                                 Show the paired conversation timeline
   commandcodex diff <job_id>     Print the immutable patch recorded for one turn
   commandcodex gc [--keep N] [--days D] [--dry-run]

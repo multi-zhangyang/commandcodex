@@ -12,6 +12,10 @@ const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "bypass",
 ]);
 
+export function defaultWaitDir(): string {
+  return path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "commandcodex-" + (process.getuid?.() ?? "user"));
+}
+
 export const DEFAULT_EXECUTOR_CHARTER =
   "[Executor charter: You are the backend/implementation engineer paired 1:1 with the lead architect (Antigravity). " +
   "Execute the requested scope directly and minimally. " +
@@ -192,7 +196,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   );
 
   return {
-    waitDir: expandHome(env.COMMANDCODEX_WAIT_DIR?.trim() || path.join(os.tmpdir(), "commandcodex-" + (process.getuid?.() ?? "user")), homeDir),
+    waitDir: expandHome(env.COMMANDCODEX_WAIT_DIR?.trim() || defaultWaitDir(), homeDir),
     defaultWorkspaceNetwork: /^(true|1)$/i.test(env.COMMANDCODEX_WORKSPACE_NETWORK?.trim() ?? ""),
     codexBin: expandHome(env.COMMANDCODEX_CODEX_BIN?.trim() || "codex", homeDir),
     runsDir: expandHome(

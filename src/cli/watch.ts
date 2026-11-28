@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { activityFields } from "../jobs/activity.js";
-import { buildAugmentedEnv } from "../config.js";
+import { buildAugmentedEnv, defaultWaitDir } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
@@ -135,22 +135,28 @@ export async function runWatch(
     let watcher: fs.FSWatcher | undefined;
     let watcherFailed = false;
     let pollTimer: NodeJS.Timeout | undefined;
+    let statusVisible = false;
+    const clearStatus = () => {
+      if (statusVisible) { process.stdout.write("\r\x1b[2K"); statusVisible = false; }
+    };
+    const log = (line: string) => { clearStatus(); console.log(line); };
     const stop = (code = 0) => {
       if (stopped) return;
       stopped = true;
+      clearStatus();
       clearInterval(pollTimer);
       watcher?.close();
       process.off("SIGINT", detach);
       resolve(code);
     };
     const detach = () => {
-      console.log(color(ANSI.dim, "\nDetached from watch; worker continues running.", useColor));
+      log(color(ANSI.dim, "\nDetached from watch; worker continues running.", useColor));
       stop();
     };
     const printEvents = (events: ParsedEvent[]) => {
       for (const event of events) {
         const line = formatEventLine(event, useColor, current!.meta.worker);
-        if (line) console.log(line);
+        if (line) log(line);
       }
     };
     const drain = () => {
@@ -202,7 +208,7 @@ export async function runWatch(
             nextInitial = undefined;
             if (!next || seen.has(next.job_id)) {
               if (!waiting) {
-                console.log(color(ANSI.dim, `Waiting for ${conversationId ? `conversation ${conversationId}'s next turn` : "the first worker turn"}... (Ctrl+C detaches)`, useColor));
+                log(color(ANSI.dim, `Waiting for ${conversationId ? `conversation ${conversationId}'s next turn` : "the first worker turn"}... (Ctrl+C detaches)`, useColor));
                 waiting = true;
               }
               return;
@@ -210,8 +216,8 @@ export async function runWatch(
             conversationId ??= next.conversation_id;
             waiting = false;
             current = { meta: next, parser: new JsonlStreamParser(), decoder: new StringDecoder("utf8"), offset: 0, activity: "", hud: "" };
-            console.log(color(ANSI.bold, `\nWatching job ${next.job_id} (${next.worker}/${next.kind}, turn ${next.turn_number}) in ${next.cwd}`, useColor));
-            console.log(color(ANSI.dim, `Conversation: ${conversationId ?? "legacy job"}; artifacts: ${store.runDir(next.job_id)}`, useColor));
+            log(color(ANSI.bold, `\nWatching job ${next.job_id} (${next.worker}/${next.kind}, turn ${next.turn_number}) in ${next.cwd}`, useColor));
+            log(color(ANSI.dim, `Conversation: ${conversationId ?? "legacy job"}; artifacts: ${store.runDir(next.job_id)}`, useColor));
           }
           drain();
           current.meta = store.getMeta(current.meta.job_id) ?? current.meta;
@@ -228,10 +234,11 @@ export async function runWatch(
             total_output_tokens: historicalUsage.total_output_tokens + live.total_output_tokens,
             cache_hit_rate: input > 0 ? cached / input : null };
           const hud = formatWatchHud(current.meta, totals);
-          if (hud !== current.hud) { current.hud = hud; console.log(color(ANSI.cyan, hud, useColor)); }
+          if (hud !== current.hud) { current.hud = hud; log(color(ANSI.cyan, hud, useColor)); }
           if (terminal) {
             printEvents(current.parser.push(current.decoder.end()));
             printEvents(current.parser.flush());
+            clearStatus();
             printWatchFooter(current.meta, useColor, registry, store.getSummary(current.meta.job_id));
             if (options.bell && process.stdout.isTTY) process.stdout.write("\x07");
             seen.add(current.meta.job_id);
@@ -242,14 +249,17 @@ export async function runWatch(
           }
           const activity = activityFields(current.meta);
           const idle = Math.floor(activity.idle_seconds ?? 0);
-          const key = `${activity.phase}:${activity.reconnect_count}:${activity.current_activity}:${Math.floor(idle / 5)}`;
-          if (key !== current.activity) {
+          const key = `${activity.phase}:${activity.reconnect_count}:${activity.current_activity}:${useColor ? Math.floor(Date.now() / 1000) : Math.floor(idle / 30)}`;
+          if (key !== current.activity || (useColor && !statusVisible)) {
             current.activity = key;
-            console.log(color(ANSI.dim, `[activity] phase=${activity.phase ?? "-"} reconnects=${activity.reconnect_count ?? 0}; ${activity.current_activity ?? "working"}; idle ${idle}s${idle >= 30 ? " (quiet command or possible stall)" : ""}`, useColor));
+            const line = `[activity] phase=${activity.phase ?? "-"} reconnects=${activity.reconnect_count ?? 0}; ${activity.current_activity ?? "working"}; idle ${idle}s${idle >= 30 ? " (quiet command or possible stall)" : ""}`;
+            if (useColor) { process.stdout.write(`\r\x1b[2K${line}`); statusVisible = true; }
+            else log(line);
           }
           return;
         }
       } catch (err) {
+        clearStatus();
         console.error("[commandcodex] watch read failed:", err instanceof Error ? err.message : String(err));
         stop(1);
       }
@@ -491,7 +501,7 @@ export async function runDoctor(
     storeWritable = false;
   }
 
-  const waitDir = config.waitDir ?? path.join(os.tmpdir(), "commandcodex-" + (process.getuid?.() ?? "user"));
+  const waitDir = config.waitDir ?? defaultWaitDir();
   let waitWritable = false;
   try {
     fs.mkdirSync(waitDir, { recursive: true, mode: 0o700 });

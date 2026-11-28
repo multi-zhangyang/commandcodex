@@ -147,6 +147,7 @@ export interface SessionBinding {
 }
 
 export interface JobMeta extends TurnEvidence {
+  workspace_root?: string;
   timeout_seconds?: number;
   job_id: string;
   worker: string;

@@ -1,6 +1,6 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import { defaultWaitDir } from "../config.js";
 import { shellQuote } from "../drivers/shell-quote.js";
 import { projectBriefForMcp } from "./manager.js";
 import type { JobBrief, JobMeta } from "../types.js";
@@ -18,18 +18,18 @@ const finish = (code, record) => { fs.writeSync(1, JSON.stringify(record, null, 
 if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || !Number.isFinite(timeout) || timeout <= 0)
   finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>]" });
 const started = Date.now();
-let seen = false, lastOwnerCheck = -Infinity, lastProgress = -Infinity, lastActivity;
+let seen = false, lastOwnerCheck = -Infinity, lastProgress = started, lastPhase;
 const tick = () => {
   try {
     const record = JSON.parse(fs.readFileSync(jobs + jobId + ".json", "utf8"));
     seen = true;
     if (record.status !== "running") finish(0, record.brief ?? record);
-    const activity = JSON.stringify([record.phase, record.current_activity]);
-    if (activity !== lastActivity || Date.now() - lastProgress >= 30000) {
-      lastActivity = activity;
+    const urgent = record.phase !== lastPhase && ["reconnecting", "finalizing"].includes(record.phase);
+    lastPhase = record.phase;
+    if (urgent || Date.now() - lastProgress >= 20000) {
       lastProgress = Date.now();
       const elapsedSec = Math.max(0, Math.floor((Date.now() - (record.started_at ?? started)) / 1000));
-      const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 200);
+      const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 80);
       fs.writeSync(2, "[commandcodex] " + jobId + " phase=" + (record.phase ?? "-") + " elapsed=" + elapsedSec + "s reconnects=" + (record.reconnect_count ?? 0) + (act ? " " + act : "") + "\\n");
     }
     if (Date.now() - lastOwnerCheck >= 2000) {
@@ -69,7 +69,7 @@ export class WaitBridge {
   private readonly runningIds = new Set<string>();
   private hbTimer?: NodeJS.Timeout;
 
-  constructor(waitDir = path.join(os.tmpdir(), "commandcodex-" + (process.getuid?.() ?? "user"))) {
+  constructor(waitDir = defaultWaitDir()) {
     this.waitDir = waitDir;
     this.jobsDir = path.join(waitDir, "jobs");
     this.scriptPath = path.join(waitDir, "wait.mjs");

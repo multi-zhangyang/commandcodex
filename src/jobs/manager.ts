@@ -12,6 +12,7 @@ import {
   collectTurnDiffStat,
   findUnexpectedChangedFiles,
   resolveReviewScope,
+  resolveGitRootSync,
   fingerprintSnapshot,
   type WorkspaceSnapshot,
   type GitFingerprint,
@@ -264,7 +265,8 @@ export class JobManager {
   async send(input: SendInput): Promise<JobBrief> {
     const cwd = this.validateCwd(input.cwd);
     const conversationId = normalizeConversationId(input.conversationId, cwd);
-    this.assertNotBusy(conversationId, cwd);
+    const repoRoot = resolveGitRootSync(cwd);
+    this.assertNotBusy(conversationId, repoRoot ?? cwd);
 
     const workerName = input.worker ?? this.config.defaultWorker;
     const driver = this.registry.get(workerName);
@@ -279,6 +281,7 @@ export class JobManager {
       bindingOrigin: input.conversationId?.trim() ? "conversation" : "cwd",
       useExistingBinding: !input.newSession,
       cwd,
+      repoRoot,
       conversationId,
       prompt: input.message,
       contextPacket: input.contextPacket,
@@ -302,7 +305,8 @@ export class JobManager {
   async review(input: ReviewInput): Promise<JobBrief> {
     const cwd = this.validateCwd(input.cwd);
     const conversationId = normalizeConversationId(input.conversationId, cwd);
-    this.assertNotBusy(conversationId, cwd);
+    const repoRoot = resolveGitRootSync(cwd);
+    this.assertNotBusy(conversationId, repoRoot ?? cwd);
 
     const driver = this.registry.get(input.worker ?? this.config.defaultWorker);
     if (driver.capabilities && !driver.capabilities.readOnly) {
@@ -323,6 +327,7 @@ export class JobManager {
       bindingOrigin: input.conversationId?.trim() ? "conversation" : "cwd",
       useExistingBinding: !input.freshSession,
       cwd,
+      repoRoot,
       conversationId,
       prompt,
       reviewInput: input,
@@ -368,12 +373,13 @@ export class JobManager {
 
     if (input.action === "get") {
       const binding = this.bindingStore.get(conversationId);
+      const { last_git_files, ...bindingView } = binding ?? {};
       const activeJobId = this.activeByConversation.get(conversationId);
       const all = this.store.queryRuns({ conversationId, limit: Infinity });
       return {
         conversation_id: conversationId,
         bound: Boolean(binding),
-        binding: binding ?? null,
+        binding: binding ? { ...bindingView, last_git_files_count: last_git_files?.length ?? 0 } : null,
         usage_totals: aggregateConversationUsage(all),
         recent_trend: computeRecentTrend(all),
         active_job_id: activeJobId ?? null,
@@ -602,9 +608,17 @@ export class JobManager {
           output_tail: String(item.aggregated_output ?? item.output ?? "").slice(-1500) });
         if (commands.length === 10) break;
       }
-      const content = truncateHead(JSON.stringify(commands, null, 2), options.maxChars ?? 12000);
-      return { job_id: jobId, section, count: commands.length, commands, ...content,
-        truncated: content.truncated || meta.logs_truncated === true };
+      const maxChars = Math.max(2, options.maxChars ?? 12000);
+      let truncated = meta.logs_truncated === true;
+      while (JSON.stringify(commands).length > maxChars) {
+        truncated = true;
+        if (commands.length > 1) { commands.shift(); continue; }
+        const item = commands[0], over = JSON.stringify(commands).length - maxChars;
+        if (item.output_tail) item.output_tail = item.output_tail.slice(over);
+        else if (item.command) item.command = item.command.slice(0, Math.max(0, item.command.length - over));
+        else commands.shift();
+      }
+      return { job_id: jobId, section, count: commands.length, commands, truncated };
     }
 
     const artifact = this.store.readArtifact(jobId, section, options);
@@ -659,9 +673,21 @@ export class JobManager {
     return isProcessAlive(meta.pid) || (meta.pgid !== undefined && isProcessAlive(-meta.pgid));
   }
 
+  private workspaceKey(meta: JobMeta): string {
+    if (meta.workspace_root) return meta.workspace_root;
+    // Older running artifacts did not persist the repository root.
+    for (let dir = meta.cwd; ; dir = path.dirname(dir)) {
+      const git = path.join(dir, ".git");
+      if (fs.existsSync(path.join(git, "HEAD"))) return dir;
+      try { if (fs.statSync(git).isFile() && fs.readFileSync(git, "utf8").startsWith("gitdir:")) return dir; } catch {}
+      if (path.dirname(dir) === dir) return meta.cwd;
+    }
+  }
+
   private forgetOrphan(meta: JobMeta): void {
     this.orphanJobs.delete(meta.job_id);
-    if (this.activeByCwd.get(meta.cwd) === meta.job_id) this.activeByCwd.delete(meta.cwd);
+    const workspace = this.workspaceKey(meta);
+    if (this.activeByCwd.get(workspace) === meta.job_id) this.activeByCwd.delete(workspace);
     if (meta.conversation_id && this.activeByConversation.get(meta.conversation_id) === meta.job_id) {
       this.activeByConversation.delete(meta.conversation_id);
     }
@@ -680,7 +706,7 @@ export class JobManager {
       if (this.workerAlive(meta) || isProcessAlive(meta.owner_pid)) {
         try { meta.cwd = fs.realpathSync.native(meta.cwd); } catch { meta.cwd = path.resolve(meta.cwd); }
         this.orphanJobs.set(meta.job_id, meta);
-        this.activeByCwd.set(meta.cwd, meta.job_id);
+        this.activeByCwd.set(this.workspaceKey(meta), meta.job_id);
         if (meta.conversation_id) this.activeByConversation.set(meta.conversation_id, meta.job_id);
       } else {
         this.forgetOrphan(previous);
@@ -924,6 +950,7 @@ export class JobManager {
     bindingOrigin: BindingOrigin;
     useExistingBinding: boolean;
     cwd: string;
+    repoRoot?: string;
     conversationId: string;
     prompt: string;
     contextPacket?: ContextPacket;
@@ -944,11 +971,12 @@ export class JobManager {
   }): Promise<JobBrief> {
     const driver = this.registry.get(params.worker);
 
-    this.assertNotBusy(params.conversationId, params.cwd);
+    const workspace = params.repoRoot ?? params.cwd;
+    this.assertNotBusy(params.conversationId, workspace);
     const jobId = this.store.createJobId();
     const locks: FileLock[] = [];
     try {
-      for (const key of [`cwd:${params.cwd}`, `conversation:${params.conversationId}`]) {
+      for (const key of [`cwd:${workspace}`, `conversation:${params.conversationId}`]) {
         locks.push(this.acquireSlotLock(key));
       }
     } catch (err) {
@@ -956,7 +984,7 @@ export class JobManager {
       throw err;
     }
     // Reserve synchronously, before snapshotting, resume drift checks, or spawning.
-    this.activeByCwd.set(params.cwd, jobId);
+    this.activeByCwd.set(workspace, jobId);
     this.activeByConversation.set(params.conversationId, jobId);
     const existingBinding = params.useExistingBinding ? this.bindingStore.get(params.conversationId) : undefined;
     const resume = Boolean(existingBinding && existingBinding.worker === driver.name && driver.capabilities?.resume !== false);
@@ -969,6 +997,7 @@ export class JobManager {
       worker: driver.name,
       kind: params.kind,
       cwd: params.cwd,
+      workspace_root: workspace,
       status: "running",
       permission_mode: params.permissionMode,
       reasoning_effort: params.reasoningEffort,
@@ -992,7 +1021,7 @@ export class JobManager {
     try {
       this.store.createRun(meta, params.prompt);
     } catch (err) {
-      this.activeByCwd.delete(params.cwd);
+      this.activeByCwd.delete(workspace);
       this.activeByConversation.delete(params.conversationId);
       for (const lock of locks) lock.release();
       meta.status = "failed";
@@ -1183,8 +1212,8 @@ export class JobManager {
         clearTimeout(active.activityTimer);
         for (const lock of locks) lock.release();
         this.activeJobs.delete(jobId);
-        if (this.activeByCwd.get(params.cwd) === jobId) {
-          this.activeByCwd.delete(params.cwd);
+        if (this.activeByCwd.get(workspace) === jobId) {
+          this.activeByCwd.delete(workspace);
         }
         if (this.activeByConversation.get(params.conversationId) === jobId) {
           this.activeByConversation.delete(params.conversationId);
@@ -1323,7 +1352,8 @@ export class JobManager {
         gitEvidence.turn_changed_files = active.before ? await collectTurnChangedFiles(active.before, after) : undefined;
         gitEvidence.turn_baseline_ref = active.meta.turn_baseline_ref;
         if (gitEvidence.turn_changed_files) {
-          gitEvidence.unexpected_changed_files = findUnexpectedChangedFiles(gitEvidence.turn_changed_files, active.meta.allowed_paths);
+          gitEvidence.unexpected_changed_files = findUnexpectedChangedFiles(gitEvidence.turn_changed_files, active.meta.allowed_paths,
+            path.relative(active.before?.root ?? active.meta.cwd, active.meta.cwd).replaceAll(path.sep, "/"));
           if (gitEvidence.turn_changed_files.length) {
             try {
               gitEvidence.turn_diff_stat = await collectTurnDiffStat(active.meta.cwd, active.meta.turn_baseline_ref,
@@ -1454,8 +1484,9 @@ export class JobManager {
       for (const lock of active.locks) {
         try { lock.release(); } catch (err) { console.error("[commandcodex] lock cleanup failed:", err); }
       }
-      if (this.activeByCwd.get(active.meta.cwd) === active.meta.job_id) {
-        this.activeByCwd.delete(active.meta.cwd);
+      const workspace = this.workspaceKey(active.meta);
+      if (this.activeByCwd.get(workspace) === active.meta.job_id) {
+        this.activeByCwd.delete(workspace);
       }
       if (
         active.meta.conversation_id &&

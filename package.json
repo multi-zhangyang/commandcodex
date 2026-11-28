@@ -1,13 +1,14 @@
 {
   "name": "commandcodex",
-  "version": "0.8.0",
+  "version": "1.0.0",
   "files": ["dist", "plugin", "scripts", "README.md", "LICENSE"],
-  "description": "Plugin-first MCP supervisor and live spectator CLI for orchestrating Codex CLI (and other CLI workers) from Antigravity.",
+  "description": "Ultra-thin Antigravity ⇄ Codex CLI 1:1 pairing with persistent sessions and completion wakeup.",
   "type": "module",
   "bin": {
     "commandcodex": "./dist/index.js"
   },
   "scripts": {
+    "prepack": "npm run build",
     "build": "tsc -p tsconfig.json",
     "build:test": "tsc -p tsconfig.test.json",
     "test": "npm run build && npm run build:test && node --test dist-test/test/*.test.js",

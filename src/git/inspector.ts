@@ -47,6 +47,39 @@ async function probe(cwd: string) {
   };
 }
 
+export function resolveGitRootSync(cwd: string): string | undefined {
+  let current: string;
+  try { current = fs.realpathSync.native(path.resolve(cwd)); }
+  catch { current = path.resolve(cwd); }
+  while (true) {
+    const dotGit = path.join(current, ".git");
+    try {
+      const stat = fs.statSync(dotGit);
+      if (stat.isFile() || (stat.isDirectory() && fs.existsSync(path.join(dotGit, "HEAD")))) {
+        return current;
+      }
+    } catch { /* Keep walking up ancestors. */ }
+    const parent = path.dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+export async function resolveGitRoot(cwd: string): Promise<string | undefined> {
+  const { root, error } = await probe(cwd);
+  if (error) throw new Error(error);
+  return root;
+}
+
+async function trackedBaseline(root: string, head: string): Promise<string> {
+  const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
+  if (!status.ok) throw new Error(status.error);
+  if (!status.stdout) return head;
+  const created = await runGit(root, ["stash", "create"]);
+  if (!created.ok) throw new Error(`Cannot capture turn baseline: ${created.error}`);
+  return created.stdout.trim() || head;
+}
+
 export interface WorkspaceSnapshot {
   is_git_repo: boolean;
   root?: string;
@@ -102,14 +135,8 @@ export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSn
   if (!head.ok && head.stderr.trim()) errors.push(head.error!);
 
   if (snapshot.head && status.ok) {
-    const trackedDirty = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
-    if (!trackedDirty.ok) errors.push(trackedDirty.error!);
-    else if (!trackedDirty.stdout) snapshot.baseline = snapshot.head;
-    else {
-      const created = await runGit(root, ["stash", "create"]);
-      if (!created.ok) errors.push(`Cannot capture turn baseline: ${created.error}`);
-      else snapshot.baseline = created.stdout.trim() || snapshot.head;
-    }
+    try { snapshot.baseline = await trackedBaseline(root, snapshot.head); }
+    catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
   }
 
   if (status.ok) {
@@ -284,12 +311,7 @@ export async function captureTurnBaseline(cwd: string): Promise<string | undefin
     if (head.stderr.trim()) throw new Error(head.error);
     return undefined;
   }
-  const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
-  if (!status.ok) throw new Error(status.error);
-  if (!status.stdout) return head.stdout.trim();
-  const baseline = await runGit(root, ["stash", "create"]);
-  if (!baseline.ok) throw new Error(`Cannot capture turn baseline: ${baseline.error}`);
-  return baseline.stdout.trim() || head.stdout.trim();
+  return trackedBaseline(root, head.stdout.trim());
 }
 
 function relativePath(value: string): string | undefined {
@@ -298,9 +320,12 @@ function relativePath(value: string): string | undefined {
   return normalized.replace(/\/$/, "") || ".";
 }
 
-export function findUnexpectedChangedFiles(files: string[], allowedPaths?: string[]): string[] | undefined {
+export function findUnexpectedChangedFiles(files: string[], allowedPaths?: string[], cwdRelativePrefix = ""): string[] | undefined {
   if (allowedPaths === undefined) return undefined;
-  const allowed = allowedPaths.map(relativePath).filter((value): value is string => value !== undefined);
+  const prefix = relativePath(cwdRelativePrefix) ?? ".";
+  const allowed = allowedPaths.map(relativePath).filter((value): value is string => value !== undefined)
+    .map((value) => prefix === "." || value === prefix || value.startsWith(`${prefix}/`) ? value
+      : value === "." ? prefix : `${prefix}/${value}`);
   return [...new Set(files.map((file) => relativePath(file) ?? file))].filter((file) =>
     relativePath(file) === undefined || !allowed.some((prefix) => prefix === "." || file === prefix || file.startsWith(`${prefix}/`))).sort();
 }

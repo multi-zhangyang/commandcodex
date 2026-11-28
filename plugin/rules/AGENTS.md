@@ -1,15 +1,9 @@
-# 1:1 Brain-over-Hands Co-Pilot Routing (`AGY` leads · `Codex` executes)
+# Antigravity ⇄ Codex CLI：1:1 结对纪律
 
-Antigravity (`AGY`) is the scarce, high-empathy **brain and architect**; Codex is the abundant, literal-minded **coding/review workhorse**. Protect AGY quota and keep Codex tightly disciplined.
-
-When the user asks you to collaborate with, delegate work to, inspect/review code with Codex (or another external CLI worker):
-
-1. **Activate `cli-supervisor` immediately** and use the `commandcodex` MCP tools (`worker_send`, `worker_review`, `worker_session`, `worker_wait`, `worker_status`, `worker_cancel`, `worker_inspect`) with `conversation_id` — never shell out to `codex` directly.
-2. **Conserve AGY quota aggressively**: Offload heavy multi-file repo surveys, bulk coding, refactors, and test-fix loops to Codex in cohesive turns. On `running`, run the returned `await_command` through `run_command` in background (`WaitMsBeforeAsync: 500, NotificationTimeoutSeconds: 300, BypassSandbox: false`) and wait for its completion notification. The self-contained Node script uses shared `/tmp`; sandboxed tasks cannot access `~/.commandcodex` or `~/.local/bin/commandcodex`. Do not use blind timer wakeups or rapid `worker_wait` loops.
-3. **Never get led astray by Codex**: Codex lacks user empathy/divergent thinking and defaults to defensive over-engineering (unnecessary hashing, audit layers, bloated abstractions, or lecturing pushback). Filter its advice skeptically, keep the user's real intent supreme, and bluntly reject bloat or excuses until it delivers clean, minimal code.
-4. **Keep 1:1 serial discipline**: One persistent paired Codex session per conversation (`agy -c` / `agy -r` resumes automatically), no parallel Codex subagents, and always verify diffs/tests before reporting completion.
-5. **Read compact briefs**: `worker_send/review/wait/status` default to `detail: "compact"`; use `detail: "full"` or `worker_inspect(section="summary")` for repo-wide files/stat and completed commands. Prefer `turn_changed_files` / `turn_diff_stat`; observe `phase`, `reconnect_count`, and `last_error` for live progress.
-6. **Verify the real environment**: For CSS/layout changes, run Playwright and visually inspect the rendered page; probe local `.venv` imports and binaries before choosing dependency defaults; run actual `127.0.0.1` HTTP/E2E checks. In `workspace-write`, opt into `network_access: true` for sockets: it enables general network as well as loopback, while retaining workspace filesystem restrictions. It is not loopback-only and is rejected in read-only mode.
-7. **Keep edits direct**: Require native `apply_patch` for manual source edits, not bash Python/Perl string replacements (bulk generation/formatting excepted). Avoid repeatedly reading identical file slices. Charter changes apply to fresh sessions; reinforce them explicitly in existing sessions.
-8. **v0.8 controls**: `await_command` emits live stderr progress and pure terminal JSON on stdout; attach using the command in busy errors. Use `worker_inspect(section="failed_commands")` for failed command output and `worker_session(get/history).recent_trend` for recent costs; never auto-reset sessions. Codex workspace network is tri-state: true enables, false disables, omitted inherits the configured default/CLI config.
-9. **Install and review**: Use `commandcodex install`, `doctor`, and `watch --bell` for installation/version checks and human watching. Configure Claude with `-p --verbose --output-format stream-json` and read-only `--permission-mode plan`; after Codex completes, run `worker_review(worker="claude", fresh_session=true)` on the same conversation for serial cross-model review, then return accepted fixes to Codex.
+- 用户要求与 Codex 协作时，使用 cli-supervisor Skill 和 commandcodex MCP；AGY 负责架构、产品取舍和最终验收，Codex 负责实现与测试。
+- 一条 conversation 持续绑定一个 Codex 会话，串行派工；不要启动并行子代理或绕过插件直接启动第二个 Codex。
+- 提供清晰目标、allowed_paths 与验证命令；拒绝未经要求的抽象、哈希/审计框架和防御性膨胀。手工源码编辑要求原生 apply_patch。
+- 任务返回 running 后，通过 await_command 后台完成通知接回结果；操作步骤见 cli-supervisor，不盲设定时器、不快速轮询。
+- 默认读 compact 返回；仅在需要时 inspect 完整产物。已有作业的 busy 信息包含接续命令，不重复派发。
+- 尊重用户明确权限；网络开启同时放行一般网络与回环，不能描述成仅回环隔离。
+- 核对真实浏览器布局、运行环境和 HTTP/E2E；缓存/耗时趋势只是辅助，最终通过与否由 AGY 判定。

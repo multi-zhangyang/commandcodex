@@ -15,14 +15,19 @@ function parseFlags(argv) {
     permissionMode: process.env.COMMANDCODEX_PERMISSION_MODE || "inherit",
     mcpOnly: false,
     skipValidate: false,
+    help: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === "--mcp-only") flags.mcpOnly = true;
+    if (arg === "-h" || arg === "--help") flags.help = true;
+    else if (arg === "--mcp-only") flags.mcpOnly = true;
     else if (arg === "--skip-validate") flags.skipValidate = true;
     else if (arg === "--permission-mode" && argv[i + 1]) {
       flags.permissionMode = argv[++i];
-    }
+    } else throw new Error(`Unknown or incomplete option: ${arg}. Use --help.`);
+  }
+  if (!flags.help && !["inherit", "read-only", "workspace-write", "bypass"].includes(flags.permissionMode)) {
+    throw new Error(`Invalid --permission-mode: ${flags.permissionMode}`);
   }
   return flags;
 }
@@ -91,6 +96,13 @@ function buildStagedPlugin(permissionMode) {
 
 function main() {
   const flags = parseFlags(process.argv.slice(2));
+  if (flags.help) {
+    console.log("Usage: commandcodex install [--permission-mode inherit|read-only|workspace-write|bypass] [--mcp-only] [--skip-validate]\nInstalls the Antigravity plugin and CLI link. --mcp-only registers MCP without hooks or rules.");
+    return;
+  }
+  if (repoRoot.includes(`${path.sep}_npx${path.sep}`)) {
+    throw new Error("Cannot install from an ephemeral npx cache. Run npm i -g commandcodex, or clone to a stable directory before running commandcodex install.");
+  }
   if (!fs.existsSync(distEntry)) throw new Error(`Build output missing at ${distEntry}. Run "npm run build" first.`);
 
   if (flags.mcpOnly) {
@@ -119,4 +131,5 @@ function main() {
   }
 }
 
-main();
+try { main(); }
+catch (err) { console.error(err instanceof Error ? err.message : String(err)); process.exitCode = 1; }

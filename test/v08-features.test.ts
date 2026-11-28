@@ -12,8 +12,7 @@ import { runDoctor, runWatch } from "../src/cli/watch.js";
 import { loadConfig } from "../src/config.js";
 import { buildCodexArgs } from "../src/drivers/codex.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
-import { JsonlStreamParser } from "../src/drivers/jsonl-parser.js";
-import { captureTurnBaseline, collectTurnPatch } from "../src/git/inspector.js";
+import { collectTurnPatch } from "../src/git/inspector.js";
 import { JobManager } from "../src/jobs/manager.js";
 import { WaitBridge } from "../src/jobs/wait-bridge.js";
 import { createMcpServer } from "../src/mcp/server.js";
@@ -102,7 +101,7 @@ test("turn patch skips pre-existing untracked files and reverse apply preserves 
   assert.ok(Buffer.byteLength(short) <= 35);
 });
 
-test("wait script streams phase/activity progress to stderr, keeps stdout pure, forwards long deadlines", async (t) => {
+test("wait script limits stderr to important phases, keeps stdout pure, forwards long deadlines", async (t) => {
   const f = fixture(t);
   const bridge = new WaitBridge(f.config.waitDir);
   t.after(() => bridge.close());
@@ -123,11 +122,15 @@ test("wait script streams phase/activity progress to stderr, keeps stdout pure, 
     for (let i = 0; i < 100 && !pattern.test(stderr); i++) await delay(20);
     assert.match(stderr, pattern);
   }
-  await until(/phase=thinking.*reconnects=2/);
+  await delay(100);
+  assert.equal(stderr, "");
+  bridge.writeRunning({ ...running, phase: "reconnecting", current_activity: "waiting for network" });
+  await until(/phase=reconnecting.*reconnects=2/);
   bridge.writeRunning({ ...running, phase: "executing", current_activity: "git status\n--short" });
-  await until(/phase=executing.*git status --short/);
-  bridge.writeRunning({ ...running, phase: "executing", current_activity: "git diff" });
-  await until(/phase=executing.*git diff/);
+  await delay(100);
+  assert.equal(stderr.trim().split("\n").length, 1);
+  bridge.writeRunning({ ...running, phase: "finalizing", current_activity: "saving result" });
+  await until(/phase=finalizing.*saving result/);
   assert.equal(stdout, "");
   bridge.writeTerminal({ ...running, status: "completed", duration_ms: 20, watch_command: "watch", artifacts_dir: f.dir, last_message: "done" });
   assert.equal((await closed)[0], 0);
@@ -187,51 +190,16 @@ test("failed_commands inspects last ten nonzero command results with bounded out
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(ct), server.connect(st)]);
   t.after(async () => { await client.close(); await server.close(); });
-  const response = await client.callTool({ name: "worker_inspect", arguments: { job_id: job.job_id, section: "failed_commands", max_chars: 500 } });
+  const response = await client.callTool({ name: "worker_inspect", arguments: { job_id: job.job_id, section: "failed_commands", max_chars: 20000 } });
   assert.notEqual(response.isError, true);
   const data = JSON.parse((response.content as { text: string }[])[0].text);
   assert.equal(data.count, 10); assert.equal(data.commands[0].command, "cmd-4");
   assert.equal(data.commands[9].command, "cmd-13");
   assert.equal(data.commands[9].output_tail.length, 1500); assert.ok(data.commands[9].output_tail.endsWith("tail-13"));
-  assert.ok(data.content.length <= 500); assert.equal(data.truncated, true);
+  assert.equal(data.content, undefined); assert.equal(data.truncated, false);
+  const bounded = await f.manager.inspect(job.job_id, "failed_commands", { maxChars: 500 });
+  assert.ok(JSON.stringify(bounded.commands).length <= 500); assert.equal(bounded.truncated, true);
   await f.finish(job);
-});
-
-const claudeAssistant = { type: "assistant", session_id: "claude-session", message: { id: "msg-1", type: "message", role: "assistant",
-  usage: { input_tokens: 100, cache_read_input_tokens: 80, output_tokens: 20 }, content: [
-    { type: "thinking", thinking: "Check the contract first" }, { type: "text", text: "Reviewing" },
-    { type: "tool_use", id: "tool-1", name: "Bash", input: { command: "npm test" } },
-    { type: "tool_use", id: "tool-2", name: "Edit", input: { file_path: "src/a.ts", old_string: "a", new_string: "b" } },
-    { type: "tool_use", id: "tool-3", name: "Write", input: { path: "src/b.ts", content: "b" } },
-  ] } };
-
-test("Claude stream-json emits every content block, reasoning, files and usage without changing Codex parsing", () => {
-  const parser = new JsonlStreamParser();
-  const lines = [{ type: "system", subtype: "init", session_id: "claude-session" }, claudeAssistant,
-    { type: "result", subtype: "success", is_error: false, session_id: "claude-session", result: "fallback", usage: { input_tokens: 150, cache_read_input_tokens: 100, output_tokens: 30 } }];
-  const events = parser.push(lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
-  assert.deepEqual(events.map((event) => event.kind), ["thread_started", "reasoning", "agent_message", "command", "file_change", "file_change", "turn_completed"]);
-  const snap = parser.getSnapshot();
-  assert.equal(snap.sessionId, "claude-session"); assert.equal(snap.lastAgentMessage, "Reviewing");
-  assert.deepEqual(snap.reasoningBlocks, ["Check the contract first"]); assert.deepEqual(snap.filesTouched, ["src/a.ts", "src/b.ts"]);
-  assert.deepEqual(snap.usage, { input_tokens: 150, cached_input_tokens: 100, output_tokens: 30 });
-  assert.equal(parser.parseLine('{"type":"item.started","item":{"type":"command_execution","command":"git status"}}').kind, "command");
-  const fallback = new JsonlStreamParser();
-  fallback.parseLine(JSON.stringify(lines[2])); assert.equal(fallback.getSnapshot().lastAgentMessage, "fallback");
-});
-
-test("Claude result failures fail the manager even when the CLI exits zero", async (t) => {
-  const f = fixture(t);
-  for (const failure of [{ type: "result", is_error: true, result: "tool failed" },
-    { type: "result", subtype: "error_max_turns", errors: ["turn limit reached"] }]) {
-    const job = await f.manager.send({ cwd: f.cwd, message: "claude" });
-    f.emit({ type: "system", subtype: "init", session_id: "claude-session" });
-    f.emit(claudeAssistant);
-    f.emit(failure);
-    const result = await f.finish(job);
-    assert.equal(result.status, "failed"); assert.equal(result.session_id, "claude-session");
-    assert.ok(result.errors?.length); assert.equal(result.usage?.cached_input_tokens, 80);
-  }
 });
 
 test("recent trend samples latest five completed/failed runs and session get/history expose it", async (t) => {
@@ -260,7 +228,7 @@ test("watch caches historical totals during a live turn, then prints turn stat/c
   t.mock.method(console, "log", (line: string) => { output.push(line); });
   const origStdoutWrite = process.stdout.write.bind(process.stdout);
   const stdout = t.mock.method(process.stdout, "write", (value: unknown, ...rest: unknown[]) => {
-    if (value === "\x07") { written.push("\x07"); return true; }
+    if (typeof value === "string" && (value === "\x07" || value.startsWith("\r"))) { written.push(value); return true; }
     return (origStdoutWrite as (...args: unknown[]) => boolean)(value, ...rest);
   });
   const descriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
@@ -278,19 +246,19 @@ test("watch caches historical totals during a live turn, then prints turn stat/c
   assert.equal(await watch, 0);
   stdout.mock.restore();
   assert.equal(scans, 3); assert.match(output.join("\n"), /Turn cache: 50\.0%/); assert.match(output.join("\n"), /a\.ts \| 1 \+/);
-  assert.deepEqual(written, ["\x07"]);
+  assert.deepEqual(written.filter((value) => value === "\x07"), ["\x07"]);
 });
 
 test("doctor reports wait directory and installed plugin versions without requiring AGY", async (t) => {
   const f = fixture(t);
   t.mock.method(os, "homedir", () => f.dir);
   const plugin = path.join(f.dir, ".gemini", "config", "plugins", "commandcodex"); fs.mkdirSync(plugin, { recursive: true });
-  fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"0.8.0"}'); fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
+  fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"1.0.0"}'); fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
   let report: Record<string, unknown> = {};
   t.mock.method(console, "log", (line: string) => { report = JSON.parse(line); });
   assert.equal(await runDoctor(f.config, f.registry), 0);
   assert.equal(report.wait_dir, f.config.waitDir); assert.equal(report.wait_dir_writable, true);
-  assert.equal(report.repo_version, "0.8.0"); assert.equal(report.plugin_version_match, true);
+  assert.equal(report.repo_version, "1.0.0"); assert.equal(report.plugin_version_match, true);
   assert.equal(report.plugin_installed, true); assert.equal(report.hooks_file_exists, true); assert.equal(typeof report.agy_ok, "boolean");
   fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"old"}');
   const blocked = path.join(f.dir, "blocked"); fs.writeFileSync(blocked, "file");

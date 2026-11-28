@@ -49,20 +49,20 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "0.8.0",
+    version: "1.0.0",
   });
 
   server.tool(
     "worker_send",
-    "Send a message or task to the 1:1 paired CLI worker (default: codex) for this Antigravity conversation. " +
+    "Send a message or task to this Antigravity conversation's 1:1 paired Codex CLI session. " +
       "Automatically starts and binds a fresh worker session on the first turn, and automatically resumes that same bound session on every subsequent turn (including after `agy -c` / `agy -r`). " +
-      "Runs synchronously up to wait_seconds (default 45s) and defers cleanly to background status if still working.",
+      "Waits up to wait_seconds (default from config, normally 45s), then returns running status with await_command.",
     {
       detail: z.enum(["compact", "full"]).optional(),
       network_access: z.boolean().optional().describe("Workspace-write network override: true enables loopback AND general network; false explicitly disables network, overriding CLI config/extra_args; omit to inherit CLI config unless COMMANDCODEX_WORKSPACE_NETWORK enables it. Filesystem writes stay restricted. Read-only rejects true. With network disabled, 127.0.0.1 listeners fail with EPERM."),
       context_packet: contextPacketSchema,
       reasoning_effort: reasoningEffortSchema,
-      allowed_paths: z.array(z.string().min(1)).optional().describe("Advisory relative file/directory boundaries; unexpected turn changes are reported without reverting files."),
+      allowed_paths: z.array(z.string().min(1)).optional().describe("Advisory paths relative to cwd (repo-root-prefixed paths also accepted); unexpected changes are reported without reverting files."),
       message: z
         .string()
         .min(1)
@@ -88,7 +88,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .min(0)
         .max(300)
         .optional()
-        .describe("Max seconds to wait before returning running status (default 45, capped by COMMANDCODEX_MAX_WAIT_SECONDS default 55..300)."),
+        .describe("Max seconds to wait (default from config, normally 45s; COMMANDCODEX_MAX_WAIT_SECONDS defaults to 55, configurable 5..300)."),
       timeout_seconds: z
         .number()
         .min(10)
@@ -163,7 +163,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .min(0)
         .max(300)
         .optional()
-        .describe("Max seconds to wait before deferring (default 45, capped by COMMANDCODEX_MAX_WAIT_SECONDS default 55..300)."),
+        .describe("Max seconds to wait (default from config, normally 45s; capped by COMMANDCODEX_MAX_WAIT_SECONDS)."),
     },
     async (args, extra) => {
       const progress = createProgressReporter(extra);
@@ -237,7 +237,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
 
   server.tool(
     "worker_wait",
-    "Wait for a running background worker turn to finish (up to wait_seconds, default 45s).",
+    "Wait for the paired Codex turn (default from config, normally 45s), or use await_command for background completion wakeup.",
     {
       detail: z.enum(["compact", "full"]).optional(),
       job_id: z
@@ -253,7 +253,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .min(1)
         .max(300)
         .optional()
-        .describe("Max seconds to wait (default 45, capped by COMMANDCODEX_MAX_WAIT_SECONDS default 55..300)."),
+        .describe("Max seconds to wait (default from config, normally 45s; capped by COMMANDCODEX_MAX_WAIT_SECONDS)."),
     },
     async (args, extra) => {
       const progress = createProgressReporter(extra);
@@ -309,6 +309,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     "worker_cancel",
     "Terminate a running background worker turn process group and mark the job cancelled.",
     {
+      detail: z.enum(["compact", "full"]).optional(),
       job_id: z
         .string()
         .optional()
@@ -321,7 +322,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     async (args) => {
       try {
         const brief = await jobManager.cancel(args.job_id, args.conversation_id);
-        return okResult(brief);
+        return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
       } catch (err) {
         return errResult(err);
       }
