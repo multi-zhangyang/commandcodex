@@ -2,7 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { createProgressReporter } from "./progress.js";
-import type { JobManager } from "../jobs/manager.js";
+import { projectBriefForMcp, type JobManager } from "../jobs/manager.js";
 
 function okResult(payload: unknown) {
   return {
@@ -49,7 +49,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "0.6.0",
+    version: "0.8.0",
   });
 
   server.tool(
@@ -58,6 +58,8 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       "Automatically starts and binds a fresh worker session on the first turn, and automatically resumes that same bound session on every subsequent turn (including after `agy -c` / `agy -r`). " +
       "Runs synchronously up to wait_seconds (default 45s) and defers cleanly to background status if still working.",
     {
+      detail: z.enum(["compact", "full"]).optional(),
+      network_access: z.boolean().optional().describe("Workspace-write network override: true enables loopback AND general network; false explicitly disables network, overriding CLI config/extra_args; omit to inherit CLI config unless COMMANDCODEX_WORKSPACE_NETWORK enables it. Filesystem writes stay restricted. Read-only rejects true. With network disabled, 127.0.0.1 listeners fail with EPERM."),
       context_packet: contextPacketSchema,
       reasoning_effort: reasoningEffortSchema,
       allowed_paths: z.array(z.string().min(1)).optional().describe("Advisory relative file/directory boundaries; unexpected turn changes are reported without reverting files."),
@@ -109,11 +111,12 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           worker: args.worker,
           model: args.model,
           permissionMode: args.permission_mode,
+          networkAccess: args.network_access,
           extraArgs: args.extra_args,
           waitSeconds: args.wait_seconds,
           timeoutSeconds: args.timeout_seconds,
         });
-        return okResult(brief);
+        return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
       } catch (err) {
         return errResult(err);
       } finally { await progress.close(); }
@@ -125,6 +128,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     "Run a read-only code review (default: skeptical adversarial review). " +
       "By default, reuses this conversation's bound paired session so the worker doesn't waste tokens re-reading the entire codebase; set fresh_session=true for a cold blind review.",
     {
+      detail: z.enum(["compact", "full"]).optional(),
       base_ref: z.string().trim().min(1).optional().describe("Git base ref resolved to pinned commits; review includes branch changes and current dirty files."),
       reasoning_effort: reasoningEffortSchema,
       structured: z.boolean().optional().describe("Request and validate a trailing JSON review verdict (default true)."),
@@ -181,7 +185,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           waitSeconds: args.wait_seconds,
           timeoutSeconds: args.timeout_seconds,
         });
-        return okResult(brief);
+        return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
       } catch (err) {
         return errResult(err);
       } finally { await progress.close(); }
@@ -235,6 +239,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     "worker_wait",
     "Wait for a running background worker turn to finish (up to wait_seconds, default 45s).",
     {
+      detail: z.enum(["compact", "full"]).optional(),
       job_id: z
         .string()
         .optional()
@@ -259,7 +264,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           args.conversation_id,
           progress.onProgress,
         );
-        return okResult(brief);
+        return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
       } catch (err) {
         return errResult(err);
       } finally { await progress.close(); }
@@ -270,6 +275,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     "worker_status",
     "Check non-blocking status of a job_id, or view the current conversation's bound session + recent jobs.",
     {
+      detail: z.enum(["compact", "full"]).optional(),
       job_id: z.string().optional().describe("Specific job_id to inspect; omit to list recent jobs and binding."),
       conversation_id: z
         .string()
@@ -290,7 +296,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           args.limit ?? 10,
           args.conversation_id,
         );
-        return okResult(res);
+        return okResult("jobs" in res
+          ? { ...res, jobs: res.jobs.map((brief) => projectBriefForMcp(brief, args.detail ?? "compact")) }
+          : projectBriefForMcp(res, args.detail ?? "compact"));
       } catch (err) {
         return errResult(err);
       }
@@ -326,7 +334,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     {
       job_id: z.string().min(1).describe("Target job_id."),
       section: z
-        .enum(["summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff"])
+        .enum(["summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff", "failed_commands"])
         .describe("Which artifact or diff to read."),
       tail_lines: z
         .number()

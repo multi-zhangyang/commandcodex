@@ -47,6 +47,10 @@ function isNonReadOnlySandboxValue(rawValue: string): boolean {
   return normalized !== "read-only";
 }
 
+function enablesWorkspaceNetwork(expr: string): boolean {
+  return /^\s*sandbox_workspace_write\.network_access\s*=\s*["']?true["']?\s*$/i.test(expr);
+}
+
 /**
  * Inspect extraArgs and identify indices/reasons that violate read-only isolation.
  */
@@ -96,6 +100,7 @@ function scanUnsafeReadOnlyIndices(extraArgs: string[]): {
 
     if (arg === "-c" || arg === "--config") {
       const next = extraArgs[i + 1];
+      if (next && enablesWorkspaceNetwork(next)) mark(`Config override "${next}" enables network in read-only mode`, i, i + 1);
       if (next && /^\s*sandbox_mode\s*=/.test(next)) {
         const val = next.slice(next.indexOf("=") + 1);
         if (isNonReadOnlySandboxValue(val)) {
@@ -108,6 +113,7 @@ function scanUnsafeReadOnlyIndices(extraArgs: string[]): {
 
     if (arg.startsWith("-c") && arg.length > 2) {
       const expr = arg.startsWith("-c=") ? arg.slice(3) : arg.slice(2);
+      if (enablesWorkspaceNetwork(expr)) mark(`Config override "${arg}" enables network in read-only mode`, i);
       if (/^\s*sandbox_mode\s*=/.test(expr)) {
         const val = expr.slice(expr.indexOf("=") + 1);
         if (isNonReadOnlySandboxValue(val)) {
@@ -119,6 +125,7 @@ function scanUnsafeReadOnlyIndices(extraArgs: string[]): {
 
     if (arg.startsWith("--config=")) {
       const expr = arg.slice("--config=".length);
+      if (enablesWorkspaceNetwork(expr)) mark(`Config override "${arg}" enables network in read-only mode`, i);
       if (/^\s*sandbox_mode\s*=/.test(expr)) {
         const val = expr.slice(expr.indexOf("=") + 1);
         if (isNonReadOnlySandboxValue(val)) {
@@ -165,6 +172,9 @@ function hasGitAncestor(cwd: string): boolean {
  * Only targets `codex exec` and `codex exec resume`, passing cwd via spawn and prompt via stdin (`-`).
  */
 export function buildCodexArgs(req: WorkerRunRequest): string[] {
+  if (req.permissionMode === "read-only" && req.networkAccess === true) {
+    throw new Error("network_access is not allowed in read-only mode");
+  }
   for (const arg of req.extraArgs) {
     if (arg === "--" || arg === "-" || /^(-C|--cd(?:=|$)|--cwd(?:=|$)|--last(?:=|$)|--all(?:=|$))/.test(arg)) {
       throw new Error(`Reserved structural extra_args flag: ${arg}`);
@@ -208,6 +218,9 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
   }
 
   args.push(...permissionArgs(req.permissionMode));
+  if (req.permissionMode === "workspace-write" && req.networkAccess !== undefined) {
+    args.push("-c", `sandbox_workspace_write.network_access=${req.networkAccess}`);
+  }
 
   if (isResume && req.sessionId) {
     args.push(req.sessionId);

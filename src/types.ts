@@ -1,6 +1,8 @@
 export type PermissionMode = "inherit" | "read-only" | "workspace-write" | "bypass";
 export type BindingOrigin = "conversation" | "cwd";
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+export type BriefDetail = "compact" | "full";
+export type JobPhase = "preparing" | "thinking" | "editing" | "testing" | "executing" | "reconnecting" | "responding" | "finalizing";
 
 export interface ContextPacket {
   goal?: string;
@@ -49,6 +51,9 @@ export interface ConversationUsageStats {
 
 /** Shared persisted evidence, also exposed by running and completed briefs. */
 export interface TurnEvidence {
+  phase?: JobPhase;
+  reconnect_count?: number;
+  last_error?: string;
   reasoning_effort?: ReasoningEffort;
   allowed_paths?: string[];
   turn_baseline_ref?: string;
@@ -70,6 +75,7 @@ export type JobKind = "send" | "review";
 export type ReviewMode = "adversarial" | "standard";
 
 export type InspectSection =
+  | "failed_commands"
   | "summary"
   | "last_message"
   | "events"
@@ -114,12 +120,14 @@ export interface ParsedEvent {
 export interface GitEvidence {
   is_git_repo: boolean;
   branch?: string;
-  changed_files: string[];
+  changed_files?: string[];
+  repo_dirty_count?: number;
+  turn_diff_stat?: string;
   /** Net file changes between the pre-turn and post-turn workspace snapshots. */
   turn_changed_files?: string[];
   unexpected_changed_files?: string[];
   turn_baseline_ref?: string;
-  diff_stat: string;
+  diff_stat?: string;
   error?: string;
 }
 
@@ -139,6 +147,7 @@ export interface SessionBinding {
 }
 
 export interface JobMeta extends TurnEvidence {
+  timeout_seconds?: number;
   job_id: string;
   worker: string;
   kind: JobKind;
@@ -190,7 +199,7 @@ export interface JobBrief extends TurnEvidence {
   exit_code?: number | null;
   usage?: TokenUsage;
   git_evidence?: GitEvidence;
-  commands_run: string[];
+  commands_run?: string[];
   recent_activity?: string[];
   last_message?: string;
   last_message_truncated?: boolean;
@@ -199,6 +208,7 @@ export interface JobBrief extends TurnEvidence {
   error?: string;
   takeover_command?: string;
   watch_command: string;
+  await_command?: string;
   artifacts_dir: string;
   hint?: string;
 }
@@ -232,6 +242,7 @@ export interface WorkerRunRequest {
   sessionId?: string;
   model?: string;
   permissionMode: PermissionMode;
+  networkAccess?: boolean;
   reasoningEffort?: ReasoningEffort;
   extraArgs: string[];
   env?: NodeJS.ProcessEnv;
@@ -280,6 +291,8 @@ export interface WorkerDriver {
 }
 
 export interface AppConfig {
+  waitDir?: string;
+  defaultWorkspaceNetwork: boolean;
   codexBin: string;
   runsDir: string;
   bindingsFile: string;

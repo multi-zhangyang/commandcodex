@@ -54,9 +54,9 @@ test("Git snapshots detect dirty-to-dirty content, deletions, modes, renames, an
   assert.equal(after.error, undefined);
   assert.deepEqual(await collectTurnChangedFiles(before, after), ["dirty.ts", "delete.ts", "mode.ts", "old -> name.ts", "new \"quoted\" name.ts", "existing untracked", "committed.ts", "nested/ space -> \"quote\" 中文\n.ts"].sort());
   const evidence = await collectGitEvidence(cwd);
-  assert.ok(evidence.changed_files.includes("untouched.ts"));
-  assert.ok(evidence.changed_files.includes("nested/ space -> \"quote\" 中文\n.ts"));
-  assert.ok(!evidence.changed_files.includes("ignored"));
+  assert.ok(evidence.changed_files?.includes("untouched.ts"));
+  assert.ok(evidence.changed_files?.includes("nested/ space -> \"quote\" 中文\n.ts"));
+  assert.ok(!evidence.changed_files?.includes("ignored"));
 });
 
 test("NUL porcelain preserves special names and consumes rename source records", () => {

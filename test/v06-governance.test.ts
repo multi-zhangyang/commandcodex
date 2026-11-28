@@ -96,8 +96,8 @@ test("running and completed briefs are slimmed without breaking full review pars
 
   const running = await f.manager.send({ cwd: f.cwd, conversationId: "pair", message: "long task", waitSeconds: 0 });
   assert.equal(running.status, "running");
-  assert.equal(running.commands_run.length, 3);
-  assert.ok(running.commands_run.every((c) => c.length <= 100));
+  assert.equal(running.commands_run?.length, 3);
+  assert.ok(running.commands_run?.every((c) => c.length <= 100));
   assert.ok((running.recent_activity?.length ?? 0) <= 3);
   assert.ok((running.current_activity?.length ?? 0) <= 120);
   f.finishHeld();
@@ -113,5 +113,5 @@ test("running and completed briefs are slimmed without breaking full review pars
   assert.equal(review.last_message?.length, 500);
   assert.equal(review.last_message_truncated, true);
   assert.equal(review.review_result?.verdict, "APPROVE");
-  assert.ok(review.commands_run.length <= 8);
+  assert.ok(review.commands_run && review.commands_run.length <= 8);
 });

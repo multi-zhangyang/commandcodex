@@ -9,6 +9,9 @@ function clipActivity(text: string | undefined, maxChars = 120): string | undefi
 export function activityFields(meta: JobMeta, now = Date.now()) {
   const last = Date.parse(meta.last_activity_at ?? meta.created_at);
   return {
+    phase: meta.phase,
+    reconnect_count: meta.reconnect_count,
+    last_error: meta.last_error,
     permission_mode: meta.permission_mode,
     binding_origin: meta.binding_origin ?? (meta.conversation_id?.startsWith("cwd:") ? "cwd" : "conversation"),
     timeline_sequence: meta.timeline_sequence,

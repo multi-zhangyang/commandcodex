@@ -18,7 +18,7 @@ export function createProgressReporter(extra: ProgressExtra, now = Date.now) {
     const timestamp = now();
     if (closed || extra.signal?.aborted || timestamp - lastSent < 1500) return;
     lastSent = timestamp;
-    const message = `${brief.job_id}: ${brief.current_activity ?? brief.status}; idle ${Math.floor(brief.idle_seconds ?? 0)}s`.slice(0, 500);
+    const message = `${brief.job_id}: ${brief.phase ?? brief.status}; ${brief.current_activity ?? ""}; idle ${Math.floor(brief.idle_seconds ?? 0)}s`.slice(0, 500);
     try {
       const sent = extra.sendNotification({ method: "notifications/progress",
         params: { progressToken: token, progress: ++sequence, message } }).catch(() => {});

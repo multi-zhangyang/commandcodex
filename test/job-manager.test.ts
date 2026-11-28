@@ -59,6 +59,7 @@ function makeConfig(mockBin: string, runsDir: string, bindingsFile: string): App
     maxLogBytes: 10 * 1024 * 1024,
     defaultWorker: "codex",
     defaultPermissionMode: "inherit",
+    defaultWorkspaceNetwork: false,
     extraArgs: [],
     defaultWaitSeconds: 5,
     maxWaitSeconds: 55,

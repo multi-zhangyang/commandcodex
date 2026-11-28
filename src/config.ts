@@ -17,6 +17,8 @@ export const DEFAULT_EXECUTOR_CHARTER =
   "Execute the requested scope directly and minimally. " +
   "Do NOT add defensive over-engineering, unrequested hashing/audit/evidence frameworks, speculative abstractions, or lecturing pushback. " +
   "Prefer native git/OS primitives and simple direct code. " +
+  "Use native apply_patch for source edits; do not use bash python3/perl string-replace scripts for manual edits (bulk generation/formatting only). " +
+  "Avoid repeatedly sed -n re-reading the same file slices. Probe local runtime/venv imports before hardcoding dependency defaults. " +
   "Keep your final reply terse: changed files, exact verification output, and concrete blockers only.]";
 
 export function parseExecutorCharter(raw: string | undefined): string | undefined {
@@ -190,6 +192,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   );
 
   return {
+    waitDir: expandHome(env.COMMANDCODEX_WAIT_DIR?.trim() || path.join(os.tmpdir(), "commandcodex-" + (process.getuid?.() ?? "user")), homeDir),
+    defaultWorkspaceNetwork: /^(true|1)$/i.test(env.COMMANDCODEX_WORKSPACE_NETWORK?.trim() ?? ""),
     codexBin: expandHome(env.COMMANDCODEX_CODEX_BIN?.trim() || "codex", homeDir),
     runsDir: expandHome(
       env.COMMANDCODEX_RUNS_DIR?.trim() || path.join(stateDir, "runs"),

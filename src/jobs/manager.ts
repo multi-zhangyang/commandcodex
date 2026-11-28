@@ -2,13 +2,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { DriverRegistry } from "../drivers/driver.js";
-import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
+import { isReconnectMessage, JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import {
   collectFullDiff,
   collectGitEvidence,
   collectTurnChangedFiles,
   collectWorkspaceSnapshot,
   collectTurnPatch,
+  collectTurnDiffStat,
   findUnexpectedChangedFiles,
   resolveReviewScope,
   fingerprintSnapshot,
@@ -16,15 +17,17 @@ import {
   type GitFingerprint,
 } from "../git/inspector.js";
 import { activityFields } from "./activity.js";
+import { WaitBridge } from "./wait-bridge.js";
 import { acquireFileLock, isProcessAlive, type FileLock } from "../store/file-lock.js";
 import { killProcessGroup } from "../drivers/process-group.js";
 import { BindingStore } from "../store/binding-store.js";
-import { RunStore, aggregateConversationUsage, historyRow, truncateHead } from "../store/run-store.js";
+import { RunStore, aggregateConversationUsage, computeRecentTrend, historyRow, truncateHead } from "../store/run-store.js";
 import { formatContextPacket, parseReviewResult } from "./review.js";
 import { shellQuote } from "../drivers/shell-quote.js";
 export { formatContextPacket, parseReviewResult } from "./review.js";
 import type {
   AppConfig,
+  BriefDetail,
   ContextPacket,
   ReasoningEffort,
   ReviewScope,
@@ -50,6 +53,21 @@ function clipLabel(value: string, maxChars: number): string {
   const compact = value.replace(/\s+/g, " ").trim();
   return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 3)}...`;
 }
+
+export function projectBriefForMcp(brief: JobBrief, detail: BriefDetail = "compact"): JobBrief {
+  if (detail === "full") return brief;
+  const git = brief.git_evidence;
+  return {
+    ...brief,
+    commands_run: brief.status === "completed" ? undefined : brief.commands_run?.slice(-3).map((c) => clipLabel(c, 120)),
+    git_evidence: git ? {
+      is_git_repo: git.is_git_repo, branch: git.branch,
+      repo_dirty_count: git.repo_dirty_count ?? git.changed_files?.length,
+      turn_changed_files: git.turn_changed_files, turn_diff_stat: git.turn_diff_stat,
+      unexpected_changed_files: git.unexpected_changed_files, turn_baseline_ref: git.turn_baseline_ref, error: git.error,
+    } : undefined,
+  };
+}
 export type ProgressListener = (brief: JobBrief) => void | Promise<void>;
 
 interface ActiveJob {
@@ -63,6 +81,8 @@ interface ActiveJob {
   timeoutTimer: NodeJS.Timeout;
   activityTimer?: NodeJS.Timeout;
   lastActivityPersistMs: number;
+  lastBridgeWriteMs: number;
+  lastBridgeActivity?: string;
   before?: WorkspaceSnapshot;
   locks: FileLock[];
   settled: boolean;
@@ -73,9 +93,12 @@ interface ActiveJob {
   progressListeners: Set<ProgressListener>;
   progressTimer?: NodeJS.Timeout;
   lastProgressAt: number;
+  stderrBuffer: string;
+  lastReconnectError?: string;
 }
 
 export interface SendInput {
+  networkAccess?: boolean;
   contextPacket?: ContextPacket;
   reasoningEffort?: ReasoningEffort;
   allowedPaths?: string[];
@@ -217,6 +240,7 @@ function buildReviewPrompt(
  * serial turn execution, Auto-Async deferral, workspace drift sync, and git evidence.
  */
 export class JobManager {
+  private readonly waitBridge: WaitBridge;
   private closing = false;
   private readonly orphanJobs = new Map<string, JobMeta>();
   private readonly activeJobs = new Map<string, ActiveJob>();
@@ -233,6 +257,7 @@ export class JobManager {
     private readonly bindingStore: BindingStore,
     private readonly registry: DriverRegistry,
   ) {
+    this.waitBridge = new WaitBridge(config.waitDir);
     this.reconcileOrphans(true);
   }
 
@@ -263,6 +288,8 @@ export class JobManager {
       worker: driver.name,
       model: input.model ?? this.config.defaultModel,
       permissionMode,
+      networkAccess: input.networkAccess !== undefined ? input.networkAccess
+        : permissionMode === "workspace-write" && this.config.defaultWorkspaceNetwork ? true : undefined,
       extraArgs: input.extraArgs ?? this.config.extraArgs,
 
       waitSeconds: input.waitSeconds,
@@ -321,7 +348,7 @@ export class JobManager {
       const offset = Math.max(0, input.offset ?? 0);
       const limit = Math.min(200, Math.max(1, input.limit ?? 20));
       return { conversation_id: conversationId, total: all.length, offset, limit,
-        usage_totals: aggregateConversationUsage(all),
+        usage_totals: aggregateConversationUsage(all), recent_trend: computeRecentTrend(all),
         jobs: all.slice(offset, offset + limit).map((meta) => {
           const brief = this.briefForMeta(meta);
           return input.verbose ? brief : historyRow(meta, brief);
@@ -342,11 +369,13 @@ export class JobManager {
     if (input.action === "get") {
       const binding = this.bindingStore.get(conversationId);
       const activeJobId = this.activeByConversation.get(conversationId);
+      const all = this.store.queryRuns({ conversationId, limit: Infinity });
       return {
         conversation_id: conversationId,
         bound: Boolean(binding),
         binding: binding ?? null,
-        usage_totals: aggregateConversationUsage(this.store.queryRuns({ conversationId, limit: Infinity })),
+        usage_totals: aggregateConversationUsage(all),
+        recent_trend: computeRecentTrend(all),
         active_job_id: activeJobId ?? null,
         binding_origin: conversationId.startsWith("cwd:") ? "cwd" : "conversation",
         permission_mode: activeJobId ? this.store.getMeta(activeJobId)?.permission_mode : binding?.last_permission_mode,
@@ -421,7 +450,7 @@ export class JobManager {
     const active = this.activeJobs.get(resolvedJobId);
     if (!active) {
       if (this.orphanJobs.has(resolvedJobId)) {
-        const deadline = Date.now() + this.clampWaitSeconds(waitSeconds ?? 45) * 1000;
+        const deadline = Date.now() + this.clampWaitSeconds(waitSeconds ?? this.config.defaultWaitSeconds) * 1000;
         let lastProgress = -Infinity;
         while (Date.now() < deadline && this.orphanJobs.has(resolvedJobId)) {
           if (onProgress && Date.now() - lastProgress >= 1500) {
@@ -439,7 +468,7 @@ export class JobManager {
     }
 
     const boundedWait = this.clampWaitSeconds(
-      waitSeconds ?? Math.min(45, this.config.maxWaitSeconds),
+      waitSeconds ?? this.config.defaultWaitSeconds,
     );
     const unsubscribe = this.subscribeProgress(active, onProgress);
     try { return await this.waitForCompletionOrDefer(active, boundedWait); }
@@ -517,6 +546,7 @@ export class JobManager {
         this.store.writeMeta(meta);
         const brief = this.briefFromStoredMeta(meta);
         this.store.writeSummary(resolvedJobId, brief);
+        this.waitBridge.writeTerminal(brief);
         return brief;
       }
       return this.store.getSummary(resolvedJobId) ?? this.briefFromStoredMeta(meta);
@@ -551,6 +581,30 @@ export class JobManager {
         content: diff.content,
         truncated: diff.truncated,
       };
+    }
+
+    if (section === "failed_commands") {
+      const commands: { command: string; exit_code: number; output_tail: string }[] = [];
+      let raw = "";
+      try { raw = fs.readFileSync(this.store.artifactPath(jobId, "events.jsonl"), "utf8"); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+      const seen = new Set<string>();
+      for (const line of raw.split("\n").reverse()) {
+        let obj;
+        try { obj = JSON.parse(line); } catch { continue; }
+        const item = obj?.item;
+        if (!item || typeof item.command !== "string" || !Number.isFinite(item.exit_code) || item.exit_code === 0) continue;
+        if (typeof item.id === "string") {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+        }
+        commands.unshift({ command: item.command, exit_code: item.exit_code,
+          output_tail: String(item.aggregated_output ?? item.output ?? "").slice(-1500) });
+        if (commands.length === 10) break;
+      }
+      const content = truncateHead(JSON.stringify(commands, null, 2), options.maxChars ?? 12000);
+      return { job_id: jobId, section, count: commands.length, commands, ...content,
+        truncated: content.truncated || meta.logs_truncated === true };
     }
 
     const artifact = this.store.readArtifact(jobId, section, options);
@@ -593,6 +647,7 @@ export class JobManager {
       entry.handle.forceKill?.();
       this.pendingGroupCleanup.delete(jobId);
     }
+    this.waitBridge.close();
   }
 
   private acquireSlotLock(key: string): FileLock {
@@ -637,6 +692,7 @@ export class JobManager {
         meta.current_activity = "interrupted";
         this.store.writeMeta(meta);
         this.store.writeSummary(meta.job_id, this.briefFromStoredMeta(meta));
+        this.waitBridge.writeTerminal(this.briefFromStoredMeta(meta));
       }
     }
   }
@@ -691,14 +747,38 @@ export class JobManager {
     active.meta.last_activity_at = new Date(now).toISOString();
     active.meta.updated_at = active.meta.last_activity_at;
     if (event) {
+      const prevPhase = active.meta.phase;
+      if (["command", "file_change", "reasoning", "agent_message", "turn_completed"].includes(event.kind) && active.meta.phase === "reconnecting") {
+        active.meta.last_error = undefined;
+      }
       switch (event.kind) {
-        case "command": active.meta.current_activity = `${event.exitCode === undefined ? "running" : "finished"}: ${event.command ?? "command"}`.slice(0, 300); break;
-        case "file_change": active.meta.current_activity = `editing: ${event.files?.join(", ") ?? "files"}`.slice(0, 300); break;
-        case "reasoning": active.meta.current_activity = "thinking"; break;
-        case "agent_message": active.meta.current_activity = "responding"; break;
-        case "turn_started": active.meta.current_activity = "working"; break;
-        case "turn_completed": active.meta.current_activity = "finalizing workspace evidence"; break;
-        case "error": case "turn_failed": active.meta.current_activity = "worker reported an error"; break;
+        case "command":
+          active.meta.current_activity = `${event.exitCode === undefined ? "running" : "finished"}: ${event.command ?? "command"}`.slice(0, 300);
+          active.meta.phase = event.exitCode !== undefined ? undefined
+            : /\b(vitest|jest|pytest|playwright|mocha|ava|tap|cargo\s+test|go\s+test|node\s+--test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test)\b/i.test(event.command ?? "") ? "testing"
+            : /\bapply_patch\b/i.test(event.command ?? "") ? "editing" : "executing";
+          break;
+        case "file_change": active.meta.phase = "editing"; active.meta.current_activity = `editing: ${event.files?.join(", ") ?? "files"}`.slice(0, 300); break;
+        case "reasoning": active.meta.phase = "thinking"; active.meta.current_activity = "thinking"; break;
+        case "agent_message": active.meta.phase = "responding"; active.meta.current_activity = "responding"; break;
+        case "turn_started": active.meta.phase = "preparing"; active.meta.current_activity = "working"; break;
+        case "turn_completed": active.meta.phase = "finalizing"; active.meta.current_activity = "finalizing workspace evidence"; break;
+        case "error": case "turn_failed":
+          active.meta.last_error = clipLabel(event.text ?? "Unknown worker error", 200);
+          active.meta.current_activity = "worker reported an error";
+          if (event.kind === "error" && isReconnectMessage(event.text ?? "")) {
+            active.lastReconnectError = event.text;
+            active.meta.phase = "reconnecting";
+            active.meta.reconnect_count = (active.meta.reconnect_count ?? 0) + 1;
+            active.meta.current_activity = "reconnecting: " + clipLabel(event.text!, 120);
+          }
+          break;
+      }
+      if (active.meta.status === "running" && (active.meta.phase !== prevPhase ||
+          (active.meta.current_activity !== active.lastBridgeActivity && now - active.lastBridgeWriteMs >= 1000))) {
+        this.waitBridge.writeRunning(active.meta);
+        active.lastBridgeWriteMs = now;
+        active.lastBridgeActivity = active.meta.current_activity;
       }
     }
     this.notifyProgress(active);
@@ -717,6 +797,17 @@ export class JobManager {
     }
   }
 
+  private recordStderr(active: ActiveJob, chunk: string): void {
+    active.stderrBuffer += chunk;
+    const lines = active.stderrBuffer.split(/\r?\n|\r/);
+    active.stderrBuffer = lines.pop()!.slice(-4096);
+    for (const line of lines) {
+      if (isReconnectMessage(line)) {
+        this.recordActivity(active, { kind: "error", timestamp: new Date().toISOString(), text: line });
+      }
+    }
+  }
+
   private assertNotBusy(conversationId: string, cwd: string): void {
     if (this.closing) throw new Error("Supervisor is shutting down");
     this.reconcileOrphans();
@@ -724,6 +815,7 @@ export class JobManager {
     if (convJob) {
       throw new Error(
         `Conversation "${conversationId}" already has an active turn running (job: ${convJob}). ` +
+          `await_command: ${this.waitBridge.awaitCommand(convJob, this.store.getMeta(convJob)?.timeout_seconds)}. ` +
           "Wait for it with worker_wait or abort it with worker_cancel before sending another turn.",
       );
     }
@@ -731,6 +823,7 @@ export class JobManager {
     if (cwdJob) {
       throw new Error(
         `Working directory "${cwd}" already has an active turn running (job: ${cwdJob}). ` +
+          `await_command: ${this.waitBridge.awaitCommand(cwdJob, this.store.getMeta(cwdJob)?.timeout_seconds)}. ` +
           "Wait for it with worker_wait or abort it with worker_cancel before sending another turn.",
       );
     }
@@ -841,6 +934,7 @@ export class JobManager {
     worker: string;
     model?: string;
     permissionMode: PermissionMode;
+    networkAccess?: boolean;
     extraArgs: string[];
 
     waitSeconds?: number;
@@ -883,6 +977,8 @@ export class JobManager {
       owner_pid: process.pid,
       last_activity_at: now,
       current_activity: "preparing workspace snapshot",
+      phase: "preparing",
+      timeout_seconds: params.timeoutSeconds ?? this.config.defaultTimeoutSeconds,
       model: params.model,
       conversation_id: params.conversationId,
       session_id: sessionId,
@@ -899,6 +995,9 @@ export class JobManager {
       this.activeByCwd.delete(params.cwd);
       this.activeByConversation.delete(params.conversationId);
       for (const lock of locks) lock.release();
+      meta.status = "failed";
+      meta.error = err instanceof Error ? err.message : String(err);
+      this.waitBridge.writeTerminal(this.briefFromStoredMeta(meta));
       throw err;
     }
 
@@ -932,6 +1031,8 @@ export class JobManager {
       resolveCompletion,
       timeoutTimer,
       lastActivityPersistMs: Date.now(),
+      lastBridgeWriteMs: Date.now(),
+      lastBridgeActivity: meta.current_activity,
       locks,
       settled: false,
       persistBinding: params.persistBinding,
@@ -940,8 +1041,10 @@ export class JobManager {
       structuredReview: params.reviewInput?.structured !== false,
       progressListeners: new Set(),
       lastProgressAt: -Infinity,
+      stderrBuffer: "",
     };
     this.activeJobs.set(jobId, active);
+    this.waitBridge.writeRunning(meta);
 
     const unsubscribe = this.subscribeProgress(active, params.onProgress);
     try {
@@ -983,6 +1086,7 @@ export class JobManager {
             model: params.model,
             reasoningEffort: params.reasoningEffort,
             permissionMode: params.permissionMode,
+            networkAccess: params.networkAccess,
             extraArgs: params.extraArgs,
           },
           {
@@ -1052,6 +1156,7 @@ export class JobManager {
             },
             onStderrChunk: (chunk) => {
               this.recordActivity(active);
+              this.recordStderr(active, chunk);
               try {
                 const appendResult = this.store.appendStderr(jobId, chunk);
                 if (appendResult.truncated && !active.meta.logs_truncated) {
@@ -1095,7 +1200,9 @@ export class JobManager {
         } catch {
           // Best effort rollback metadata write.
         }
-        active.resolveCompletion(this.briefFromStoredMeta(active.meta));
+        const failedBrief = this.briefFromStoredMeta(active.meta);
+        this.waitBridge.writeTerminal(failedBrief);
+        active.resolveCompletion(failedBrief);
         throw err;
       }
 
@@ -1135,6 +1242,7 @@ export class JobManager {
     exitResult: DriverExitResult,
   ): Promise<void> {
     if (active.settled) return;
+    this.recordStderr(active, "\n");
     active.settled = true;
     clearTimeout(active.timeoutTimer);
     clearTimeout(active.activityTimer);
@@ -1161,6 +1269,7 @@ export class JobManager {
       }
 
       active.meta.status = status;
+      if (status === "completed") active.meta.phase = undefined;
       active.meta.finished_at = finishedAt;
       active.meta.updated_at = finishedAt;
       active.meta.duration_ms = durationMs;
@@ -1175,6 +1284,10 @@ export class JobManager {
       ) {
         active.meta.error = snap.errors[snap.errors.length - 1];
       }
+      const reconnectError = active.lastReconnectError ?? snap.lastReconnectError;
+      const errors = snap.errors.length ? snap.errors
+        : (status === "failed" || status === "timed_out") && reconnectError ? [reconnectError] : undefined;
+      if (status === "failed" && !active.meta.error) active.meta.error = errors?.at(-1);
 
       const fullMessage =
         snap.lastAgentMessage ||
@@ -1206,13 +1319,19 @@ export class JobManager {
       try {
         const after = await collectWorkspaceSnapshot(active.meta.cwd);
         gitEvidence = await collectGitEvidence(active.meta.cwd);
+        gitEvidence.repo_dirty_count = gitEvidence.changed_files?.length ?? 0;
         gitEvidence.turn_changed_files = active.before ? await collectTurnChangedFiles(active.before, after) : undefined;
         gitEvidence.turn_baseline_ref = active.meta.turn_baseline_ref;
         if (gitEvidence.turn_changed_files) {
           gitEvidence.unexpected_changed_files = findUnexpectedChangedFiles(gitEvidence.turn_changed_files, active.meta.allowed_paths);
           if (gitEvidence.turn_changed_files.length) {
             try {
-              const patch = await collectTurnPatch(active.meta.cwd, active.meta.turn_baseline_ref, gitEvidence.turn_changed_files);
+              gitEvidence.turn_diff_stat = await collectTurnDiffStat(active.meta.cwd, active.meta.turn_baseline_ref,
+                gitEvidence.turn_changed_files, active.before?.untracked);
+            } catch (err) { artifactErrors.push(`collectTurnDiffStat failed: ${err instanceof Error ? err.message : String(err)}`); }
+            try {
+              const patch = await collectTurnPatch(active.meta.cwd, active.meta.turn_baseline_ref, gitEvidence.turn_changed_files,
+                undefined, active.before?.untracked);
               this.store.writeTurnPatch(active.meta.job_id, patch);
               active.meta.has_turn_diff = true;
             } catch (err) { artifactErrors.push(`writeTurnPatch failed: ${err instanceof Error ? err.message : String(err)}`); }
@@ -1225,7 +1344,7 @@ export class JobManager {
           catch (err) { artifactErrors.push(`persistBinding failed: ${err instanceof Error ? err.message : String(err)}`); }
         }
         const boundedDiffStat = truncateHead(
-          gitEvidence.diff_stat,
+          gitEvidence.diff_stat ?? "",
           MAX_BRIEF_DIFF_STAT_CHARS,
         );
         gitEvidence.diff_stat = boundedDiffStat.truncated
@@ -1283,7 +1402,7 @@ export class JobManager {
         last_message: boundedMsg.content || undefined,
         last_message_truncated: boundedMsg.truncated || undefined,
         logs_truncated: active.meta.logs_truncated || undefined,
-        errors: snap.errors.length > 0 ? snap.errors : undefined,
+        errors,
         error: active.meta.error,
         takeover_command: takeover || undefined,
         watch_command: `commandcodex watch ${active.meta.job_id}`,
@@ -1346,7 +1465,9 @@ export class JobManager {
         this.activeByConversation.delete(active.meta.conversation_id);
       }
       this.activeJobs.delete(active.meta.job_id);
-      active.resolveCompletion(brief ?? this.briefFromStoredMeta(active.meta));
+      const terminal = brief ?? this.briefFromStoredMeta(active.meta);
+      this.waitBridge.writeTerminal(terminal);
+      active.resolveCompletion(terminal);
     }
   }
 
@@ -1383,9 +1504,10 @@ export class JobManager {
       errors: snap.errors.length > 0 ? snap.errors : undefined,
       takeover_command: takeover || undefined,
       watch_command: `commandcodex watch ${active.meta.job_id}`,
+      await_command: this.waitBridge.awaitCommand(active.meta.job_id, active.meta.timeout_seconds),
       artifacts_dir: this.store.runDir(active.meta.job_id),
       hint:
-        "Still running. Avoid rapid polling: for heavy tasks, schedule a 60-180s backoff or use longer wait_seconds before calling worker_wait.",
+        "Still running. For zero-polling wakeup, run await_command in background (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=300) and wait for completion; or call worker_wait later.",
     };
   }
 
@@ -1411,6 +1533,7 @@ export class JobManager {
         ? this.resolveTakeoverCommand(meta.worker, meta.session_id, meta.cwd)
         : undefined,
       watch_command: `commandcodex watch ${meta.job_id}`,
+      await_command: meta.status === "running" ? this.waitBridge.awaitCommand(meta.job_id, meta.timeout_seconds) : undefined,
       artifacts_dir: this.store.runDir(meta.job_id),
     };
   }

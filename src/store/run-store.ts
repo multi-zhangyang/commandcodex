@@ -61,6 +61,23 @@ export function historyRow(meta: JobMeta, brief?: JobBrief): HistoryRow {
     last_message_preview: brief?.last_message?.replace(/\s+/g, " ").slice(0, 240) || undefined };
 }
 
+/** Recent request costs and cache use, not an estimate of context window occupancy. */
+export function computeRecentTrend(metas: JobMeta[]) {
+  const recent = metas.filter((m) => (m.status === "completed" || m.status === "failed") &&
+    m.usage && Number.isFinite(m.duration_ms))
+    .sort((a, b) => b.created_at.localeCompare(a.created_at) || (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0)).slice(0, 5);
+  const usage = recent[0]?.usage;
+  const totals = aggregateConversationUsage(recent);
+  return {
+    turns_sampled: recent.length,
+    avg_duration_ms: recent.length ? Math.round(recent.reduce((sum, m) => sum + m.duration_ms!, 0) / recent.length) : null,
+    last_input_tokens: usage?.input_tokens ?? null,
+    last_uncached_input_tokens: usage?.input_tokens === undefined ? null : Math.max(0, usage.input_tokens - (usage.cached_input_tokens ?? 0)),
+    last_output_tokens: usage?.output_tokens ?? null,
+    recent_cache_hit_rate: totals.cache_hit_rate,
+  };
+}
+
 const DEFAULT_INSPECT_MAX_CHARS = 12_000;
 
 type LogFile = "events.jsonl" | "stderr.log";
@@ -333,13 +350,9 @@ export class RunStore {
     return metas.slice(offset, offset + Math.max(0, query.limit ?? 20));
   }
 
-  findLatestBySessionId(sessionId: string): JobMeta | undefined {
-    return this.queryRuns({ sessionId, limit: 1 })[0];
-  }
-
   readArtifact(
     jobId: string,
-    section: Exclude<InspectSection, "diff">,
+    section: Exclude<InspectSection, "diff" | "failed_commands">,
     options: { tailLines?: number; maxChars?: number } = {},
   ): {
     file_path: string;
@@ -347,7 +360,7 @@ export class RunStore {
     truncated: boolean;
   } {
     const maxChars = options.maxChars ?? DEFAULT_INSPECT_MAX_CHARS;
-    const fileMap: Record<Exclude<InspectSection, "diff">, string> = {
+    const fileMap: Record<Exclude<InspectSection, "diff" | "failed_commands">, string> = {
       summary: this.artifactPath(jobId, "summary.json"),
       last_message: this.artifactPath(jobId, "last-message.md"),
       events: this.artifactPath(jobId, "events.jsonl"),

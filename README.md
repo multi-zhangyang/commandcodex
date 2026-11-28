@@ -15,12 +15,13 @@
 
 但如果你把每次调用都做成“一次性子代理”，就会出现两个很蠢的问题：**每次派活 Codex 都要开新 Session 从零重读整个仓库**；或者恢复昨天的旧 `agy` 对话时，**找不到昨天已经培养好默契的那条 Codex Session**。
 
-**`commandcodex` v0.6 采用「AGY 主脑节流 + 铁腕控剑（1 对 1 粘性结对）」模型**：
+**`commandcodex` v0.8.0 采用「AGY 主脑节流 + 铁腕控剑（1 对 1 粘性结对）」模型**：
 
 > **为什么这么设计？** Antigravity（Gemini）聪明、懂人话、替用户着想但**额度金贵**；Codex CLI 后端编码与代码审查硬核、**额度充裕**，却容易“防御性过度编码”、不够发散也不替人着想。`commandcodex` 让 **AGY 稳坐主脑掌舵省额度，把重度读仓/写码/跑测全压给 Codex 吃满缓存（90%+），同时用纪律铁律按住 Codex 不让它带偏节奏**。
 
 - **首轮自动注入「执行官纪律铁律（Executor Charter）」+ 反带偏规则**：新建 Codex 会话首轮自动附带极简纪律约束（严禁防御性过度编码、严禁未经要求加哈希/审计壳子、严禁说教推诿、回复极简），后续轮次走 Prompt Cache 零负担；[AGENTS.md](./plugin/rules/AGENTS.md) 与 [SKILL.md](./plugin/skills/cli-supervisor/SKILL.md) 明确要求 AGY 把读仓与实现外包给 Codex、严格审核并打回臃肿设计。
-- **极简 `JobBrief` 瘦身 + 告别轮询空转**：运行态与完成态返回体大幅砍掉冗余长命令刷屏（默认摘要上限 `COMMANDCODEX_MAX_BRIEF_CHARS=3000`，完整原文留盘按需 `worker_inspect`）；释放 `COMMANDCODEX_MAX_WAIT_SECONDS` 上限至 `300s`，配合 AGY `schedule` 退避唤醒，不再连打十几次 `worker_wait` 烧主脑额度。
+- **共享 `/tmp` 完成唤醒 + 精简返回**：运行态返回 `await_command`，AGY 用 `run_command` 后台执行，完成通知唤醒主脑；默认 `detail: "compact"` 去掉全仓 `changed_files` / `diff_stat` 和完成态命令列表，保留本轮 `turn_changed_files` / `turn_diff_stat`、`repo_dirty_count` 和最终回复。`detail: "full"` 或 `worker_inspect(section="summary")` 可读取完整摘要，持久化产物格式兼容旧版。
+- **真实运行阶段与网络选项**：`phase` / `reconnect_count` / `last_error` 透出测试、编辑与重连状态；`workspace-write` 可显式开启 `network_access: true`，支持本机端口集成测试，同时开放一般网络，保留工作区文件写入限制。
 - **1:1 对话级持久绑定（`agy conversation_id ⇄ codex session_id`）**：
   - 新开 `agy` 对话首次调用自动建连并持久化 `~/.commandcodex/bindings.json`（跨进程文件锁、严格 1:1 唯一性与损坏备份保护）；后续第 2..N 轮及 `agy -c` / `agy -r` 恢复全部自动 `codex exec resume` 续聊（`SessionStart` Hook 自动提示恢复绑定）。
 - **纯 Git 原生本轮差量 & 零副作用回看（`turn_diff`）**：彻底去掉全仓文件哈希，直接以原生 `git diff` + 轻量 `lstat` 识别 `turn_changed_files` 与越界 `allowed_paths`，并用只读 `git stash create` / `HEAD` 基线直出每轮不可变 `turn.patch`（`worker_inspect(section="turn_diff")` / `commandcodex diff <job_id>`）。
@@ -144,6 +145,8 @@ commandcodex takeover [job_id]              # 安全检查当前运行态并打�
 | `COMMANDCODEX_CODEX_BIN` | `codex` | Codex 可执行文件名或绝对路径 |
 | `COMMANDCODEX_BINDINGS_FILE` | `~/.commandcodex/bindings.json` | 1:1 对话绑定文件持久化路径 |
 | `COMMANDCODEX_RUNS_DIR` | `~/.commandcodex/runs` | 运行事件流与产物落盘目录 |
+| `COMMANDCODEX_WAIT_DIR` | `/tmp/commandcodex-<uid>`（`os.tmpdir()`） | 沙箱可读的 `wait.mjs` 与原子作业记录；目录权限 0700，超过 24h 的记录每小时至多清理一次 |
+| `COMMANDCODEX_WORKSPACE_NETWORK` | `false` | `workspace-write` 默认是否开放一般网络及回环端口；单次可用 `network_access` 覆盖 |
 | `COMMANDCODEX_MAX_LOG_BYTES` | `10485760` (10 MiB) | 单个任务 `events.jsonl` / `stderr.log` 的最大字节上限 |
 | `COMMANDCODEX_DEFAULT_WAIT_SECONDS` | `45` | Auto-Async 默认同步等待秒数 |
 | `COMMANDCODEX_MAX_WAIT_SECONDS` | `55` | 单次 `wait_seconds` 上限（可配范围 `5..300`） |
@@ -161,6 +164,37 @@ commandcodex takeover [job_id]              # 安全检查当前运行态并打�
 
 ---
 
+## v0.8 完成通知与实战验收
+
+`worker_send(wait_seconds=0)` 返回运行态后，将返回的 `await_command` 原样交给 Antigravity：
+
+```text
+run_command(CommandLine: <await_command>, WaitMsBeforeAsync: 500,
+            NotificationTimeoutSeconds: 300, BypassSandbox: false)
+```
+
+等待该后台任务完成通知即可；若通知窗口到期，查看同一后台任务的 stderr：phase/activity 改变时输出一行进度，静默时每 30s 一行，stdout 始终只输出终态 JSON。脚本只依赖 `node` 和共享宿主 `/tmp`，不访问 Standard Sandbox 无权读取的 home 目录。默认等 1800s；执行超时超过 1700s 时，`await_command` 自动带执行超时加 60s。心跳每 10s 更新，60s 过期退出 2（进程可能退出或休眠）；记录 5s 未出现退出 1；等待超时退出 124，作业可能仍在运行。底层文件监听附带 500ms 检查，不需要主模型盲设定时器。macOS 等环境请用 `COMMANDCODEX_WAIT_DIR` 指向双方实际共享的目录。
+
+MCP progress 仅在当前请求存续时有效。send/review/wait 默认等待 `COMMANDCODEX_DEFAULT_WAIT_SECONDS=45`，还受 `COMMANDCODEX_MAX_WAIT_SECONDS=55` 限制（可配 5–300）；等待结束返回 running，不会取消作业。执行硬超时另由 `timeout_seconds` 控制（默认 900s）。
+
+`worker_send/review/wait/status` 支持 `detail: "compact"`（默认）与 `"full"`；`summary.json` 保留完整 brief，`worker_inspect(section="summary")` 读取它。`turn_diff_stat` 使用本轮基线运行原生 Git；修改既有未跟踪文件时仅附提示，因未保存其修改前内容。`phase` 包含 preparing、thinking、editing、testing、executing、reconnecting、responding、finalizing；没有对应事件时可缺省。重连恢复后清除当前错误，保留 `reconnect_count`，不将恢复过的重连当致命失败。
+
+`workspace-write` 下 `network_access` 为三态：`true` 显式开启、`false` 显式关闭（覆盖 CLI 配置和 extra_args）、省略则继承 CLI 配置；若 `COMMANDCODEX_WORKSPACE_NETWORK=true`，省略时默认开启。开启同时放行 `127.0.0.1` 监听与一般出站网络，文件写入仍限工作区，不是仅回环隔离；read-only 拒绝 true。此选项只由 Codex adapter 实现。
+
+`worker_inspect(section="failed_commands")` 按需从已有 events 读取最近最多 10 条非零退出命令，每条输出尾部最多 1500 字符。`worker_session(action="get" | "history")` 的 `recent_trend` 展示最近最多 5 轮 completed/failed 的平均耗时、最后输入/未缓存输入/输出和加权缓存命中率；这是成本趋势，不是上下文窗口占用估算，不会自动重置会话。
+
+`commandcodex watch --bell` 在 TTY 中于一轮结束时响铃，并显示本轮 diff stat / 缓存命中率；历史 usage 缓存到下一轮完成才刷新。`commandcodex doctor` 检查 waitDir 可写性、已安装插件版本与 hooks 文件。`commandcodex install [--permission-mode workspace-write]` 转发安装参数，先验证/安装插件再替换 CLI 链接；安装时显式设置的 HOME、WAIT_DIR、WORKSPACE_NETWORK、EXTRA_ARGS 和等待配置（均带 `COMMANDCODEX_` 前缀）会保存在 MCP 配置中。
+
+`turn.patch` 跳过既有未跟踪文件并附注释（无修改前内容），避免反向应用删除用户原文件；tracked 和新建文件仍生成原生 Git patch。
+
+AGY 验收三条铁律：
+
+1. CSS/布局修改必须实际跑 Playwright 并目视核对渲染结果。
+2. 依赖默认值必须核对本机 `.venv` 导入与二进制版本，不能只看源码推断。
+3. HTTP/E2E 必须实际验证 `127.0.0.1` 服务；内存单测和类型检查不能代替。
+
+内置 charter 要求手工源码编辑使用原生 `apply_patch`，禁止 Bash Python/Perl 字符串替换（批量生成/格式化除外），避免重复切片读取，并先探测本地 runtime/venv。charter 只在新会话注入，已有会话需明确发送这些规则。
+
 ## 零代码扩展其他 CLI Worker
 
 通过 `~/.commandcodex/workers.json`（或 `COMMANDCODEX_WORKERS_JSON`）即可直接接入任意 CLI 工具，无需修改 TypeScript 代码：
@@ -170,7 +204,7 @@ commandcodex takeover [job_id]              # 安全检查当前运行态并打�
   {
     "name": "claude",
     "command": "claude",
-    "args": ["-p", "--output-format", "stream-json"],
+    "args": ["-p", "--verbose", "--output-format", "stream-json"],
     "readOnlyArgs": ["--permission-mode", "plan"],
     "resumeArgs": ["--resume", "{{session_id}}"],
     "takeoverTemplate": "claude --resume {{session_id}}"
@@ -179,6 +213,14 @@ commandcodex takeover [job_id]              # 安全检查当前运行态并打�
 ```
 
 如需深度定制事件解析或协议（例如接入 `codex app-server`），实现 [src/drivers/driver.ts](./src/drivers/driver.ts) 中的 `WorkerDriver` 接口并在 [src/drivers/registry.ts](./src/drivers/registry.ts) 注册即可复用全套 MCP、1:1 会话绑定、Git 证据采集与 Watch 看板。
+
+内置解析 Claude Code 的 init、assistant text/thinking/Bash/文件编辑、usage 与 result 成败；其他 CLI 的事件格式不自动兼容。跨模型复核可串行执行：
+
+```text
+worker_send(worker="codex", conversation_id="pair", cwd="/repo", message="实现指定功能")
+# 等上轮完成后，再由 Claude 做独立只读复核；AGY 裁决并回交 Codex 修复
+worker_review(worker="claude", conversation_id="pair", cwd="/repo", fresh_session=true)
+```
 
 ---
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
 import { runDiff, runDoctor, runGc, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
 import { createDriverRegistry } from "./drivers/registry.js";
@@ -13,7 +15,8 @@ function printHelp(): void {
 
 Usage:
   commandcodex [mcp]             Start the MCP stdio server (default)
-  commandcodex watch [job_id] [--conversation <id>] [--once]
+  commandcodex install [...]     Install the Antigravity plugin (forwards installer flags)
+  commandcodex watch [job_id] [--conversation <id>] [--once] [--bell]
                                 Follow one conversation; --once stops after one turn
   commandcodex takeover [job_id] [--conversation <id>]
                                 Print a safe human handoff command
@@ -38,6 +41,16 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === "install") {
+    const script = fileURLToPath(new URL("../scripts/install-agy.mjs", import.meta.url));
+    process.exitCode = await new Promise<number>((resolve, reject) => {
+      const child = spawn(process.execPath, [script, ...args.slice(1)], { stdio: "inherit" });
+      child.once("error", reject);
+      child.once("close", (code) => resolve(code ?? 1));
+    });
+    return;
+  }
+
   const config = loadConfig();
   const registry = createDriverRegistry(config);
 
@@ -51,10 +64,10 @@ async function main(): Promise<void> {
 
   if (cmd === "watch") {
     const parsed = parseArgs({ args: args.slice(1), allowPositionals: true,
-      options: { once: { type: "boolean" }, conversation: { type: "string" } } });
+      options: { once: { type: "boolean" }, bell: { type: "boolean" }, conversation: { type: "string" } } });
     if (parsed.positionals.length > 1) throw new Error("watch accepts at most one job_id");
     const code = await runWatch(config, parsed.positionals[0], registry,
-      { once: parsed.values.once, conversationId: parsed.values.conversation });
+      { once: parsed.values.once, bell: parsed.values.bell, conversationId: parsed.values.conversation });
     process.exitCode = code;
     return;
   }

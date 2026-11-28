@@ -8,7 +8,7 @@ import type { GitEvidence, ReviewScope } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
-async function runGit(cwd: string, args: string[]) {
+async function runGit(cwd: string, args: string[], allowedExitCodes: number[] = [0]) {
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
       cwd, timeout: 5000, maxBuffer: 16 * 1024 * 1024,
@@ -16,8 +16,11 @@ async function runGit(cwd: string, args: string[]) {
     });
     return { ok: true, stdout, stderr, error: undefined as string | undefined };
   } catch (err) {
-    const result = err as { stdout?: string; stderr?: string; message?: string };
+    const result = err as { code?: number; stdout?: string; stderr?: string; message?: string };
     const stderr = result.stderr ?? "";
+    if (result.code !== undefined && allowedExitCodes.includes(result.code)) {
+      return { ok: true, stdout: result.stdout ?? "", stderr, error: undefined };
+    }
     return { ok: false, stdout: result.stdout ?? "", stderr,
       error: `git ${args.join(" ")}: ${stderr.trim() || result.message || "git error"}` };
   }
@@ -159,6 +162,60 @@ export async function collectGitEvidence(cwd: string): Promise<GitEvidence> {
     changed_files: status.ok ? parseStatusFiles(status.stdout) : [], diff_stat: diff.stdout.trim(),
     error: errors.length ? errors.join("; ") : undefined,
   };
+}
+
+/** Native per-turn stats; pre-existing untracked contents have no saved preimage. */
+export async function collectTurnDiffStat(
+  cwd: string,
+  baselineRef: string | undefined,
+  turnChangedFiles: string[],
+  beforeUntracked: Record<string, string> = {},
+  maxChars = 1500,
+): Promise<string> {
+  const { root, error } = await probe(cwd);
+  if (error) throw new Error(error);
+  if (!root || !turnChangedFiles.length) return "";
+  const files = [...new Set(turnChangedFiles)];
+  for (const file of files) {
+    const relative = path.relative(root, path.resolve(root, file));
+    if (!file || !relative || path.isAbsolute(file) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
+      throw new Error("Invalid turn diff path");
+    }
+  }
+  const tracked = new Set<string>();
+  const parts: string[] = [];
+  if (baselineRef) {
+    const ref = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baselineRef}^{commit}`]);
+    if (!ref.ok) throw new Error(`Invalid turn baseline: ${ref.error}`);
+    const sha = ref.stdout.trim();
+    const tree = await runGit(root, ["ls-tree", "-r", "--name-only", "-z", sha, "--", ...files.map((file) => `:(literal)${file}`)]);
+    if (!tree.ok) throw new Error(tree.error);
+    for (const file of tree.stdout.split("\0").filter(Boolean)) tracked.add(file);
+    if (tracked.size) {
+      const diff = await runGit(root, ["diff", "--stat", "--no-ext-diff", "--no-textconv", sha, "--", ...[...tracked].map((file) => `:(literal)${file}`)]);
+      if (!diff.ok) throw new Error(diff.error);
+      if (diff.stdout.trim()) parts.push(diff.stdout.trimEnd());
+    }
+  }
+  for (const file of files) {
+    if (tracked.has(file)) continue;
+    if (Object.hasOwn(beforeUntracked, file)) {
+      parts.push(` (modified pre-existing untracked: ${file})`);
+      continue;
+    }
+    try {
+      const stat = await fs.promises.lstat(path.join(root, file));
+      if (!stat.isFile() && !stat.isSymbolicLink()) continue;
+    } catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") continue; throw err; }
+    const diff = await runGit(root, ["diff", "--no-index", "--stat", "--", "/dev/null", file], [0, 1]);
+    if (!diff.ok) throw new Error(diff.error);
+    if (diff.stdout.trim()) parts.push(diff.stdout.trimEnd());
+  }
+  const content = parts.join("\n");
+  if (content.length <= maxChars) return content;
+  const notice = "\n...(truncated)".slice(0, Math.max(0, maxChars));
+  const head = content.slice(0, Math.max(0, maxChars - notice.length));
+  return head.slice(0, head.lastIndexOf("\n") >= 0 ? head.lastIndexOf("\n") : head.length) + notice;
 }
 
 /** The live diff is distinct from persisted historical turn_changed_files. */
@@ -307,6 +364,7 @@ export async function collectTurnPatch(
   baselineRef: string | undefined,
   turnChangedFiles: string[],
   maxBytes = 512 * 1024,
+  beforeUntracked: Record<string, string> = {},
 ): Promise<string> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("maxBytes must be a positive safe integer");
   const { root, error } = await probe(cwd);
@@ -353,6 +411,13 @@ export async function collectTurnPatch(
   for (const file of files) {
     if (trackedSet.has(file)) continue;
     if (remaining <= 0) { truncated = true; break; }
+    if (Object.hasOwn(beforeUntracked, file)) {
+      const note = Buffer.from(`# skipped pre-existing untracked file (no saved preimage): ${file}\n`);
+      parts.push(note.subarray(0, remaining));
+      if (note.length > remaining) truncated = true;
+      remaining = Math.max(0, remaining - note.length);
+      continue;
+    }
     let stat: fs.Stats | undefined;
     try { stat = await fs.promises.lstat(path.join(root, file)); }
     catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }

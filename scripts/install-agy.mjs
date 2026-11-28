@@ -54,18 +54,23 @@ function installCliSymlink() {
   console.log(`[install] Symlinked CLI: ${linkPath} -> ${distEntry}`);
 }
 
-function buildStagedPlugin(permissionMode) {
-  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "commandcodex-plugin-"));
-  const stagedPlugin = path.join(stagingRoot, "commandcodex");
-  fs.cpSync(pluginSrc, stagedPlugin, { recursive: true });
-
+function installEnv(permissionMode) {
   const envBlock = {};
   if (permissionMode && permissionMode !== "inherit") {
     envBlock.COMMANDCODEX_PERMISSION_MODE = permissionMode;
   }
-  if (process.env.COMMANDCODEX_EXTRA_ARGS) {
-    envBlock.COMMANDCODEX_EXTRA_ARGS = process.env.COMMANDCODEX_EXTRA_ARGS;
+  for (const name of ["COMMANDCODEX_EXTRA_ARGS", "COMMANDCODEX_WORKSPACE_NETWORK", "COMMANDCODEX_WAIT_DIR",
+    "COMMANDCODEX_HOME", "COMMANDCODEX_DEFAULT_WAIT_SECONDS", "COMMANDCODEX_MAX_WAIT_SECONDS"]) {
+    if (process.env[name] !== undefined) envBlock[name] = process.env[name];
   }
+  return envBlock;
+}
+
+function buildStagedPlugin(permissionMode) {
+  const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "commandcodex-plugin-"));
+  const stagedPlugin = path.join(stagingRoot, "commandcodex");
+  fs.cpSync(pluginSrc, stagedPlugin, { recursive: true });
+  const envBlock = installEnv(permissionMode);
 
   const serverConfig = {
     command: process.execPath,
@@ -86,15 +91,14 @@ function buildStagedPlugin(permissionMode) {
 
 function main() {
   const flags = parseFlags(process.argv.slice(2));
-  installCliSymlink();
+  if (!fs.existsSync(distEntry)) throw new Error(`Build output missing at ${distEntry}. Run "npm run build" first.`);
 
   if (flags.mcpOnly) {
     const args = ["mcp", "add"];
-    if (flags.permissionMode !== "inherit") {
-      args.push("--env", `COMMANDCODEX_PERMISSION_MODE=${flags.permissionMode}`);
-    }
+    for (const [name, value] of Object.entries(installEnv(flags.permissionMode))) args.push("--env", `${name}=${value}`);
     args.push("commandcodex", process.execPath, distEntry, "mcp");
     run("agy", args);
+    installCliSymlink();
     console.log("[install] Registered commandcodex MCP server via `agy mcp add`.");
     return;
   }
@@ -107,6 +111,7 @@ function main() {
     }
     console.log("[install] Installing plugin into Antigravity...");
     run("agy", ["plugin", "install", stagedPlugin]);
+    installCliSymlink();
     console.log("[install] Done! Start a new `agy` session to use `commandcodex`.");
     console.log("[install] Live watch command: commandcodex watch");
   } finally {
