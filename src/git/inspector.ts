@@ -2,7 +2,6 @@ import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import os from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { GitEvidence, ReviewScope } from "../types.js";
@@ -260,10 +259,18 @@ function limitPatch(content: Buffer, maxBytes: number, truncated: boolean): stri
   return (newline < 0 ? "" : prefix.slice(0, newline + 1)) + notice;
 }
 
-function diffTrees(cwd: string, maxBytes: number): Promise<{ content: Buffer; truncated: boolean }> {
+function runGitDiffStream(
+  cwd: string,
+  args: string[],
+  maxBytes: number,
+  allowedExitCodes = new Set([0]),
+): Promise<{ content: Buffer; truncated: boolean }> {
   return new Promise((resolve, reject) => {
-    const child = spawn("git", ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--binary", "--src-prefix=", "--dst-prefix=", "--", "a", "b"],
-      { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
+    const child = spawn("git", args, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    });
     const chunks: Buffer[] = [];
     let bytes = 0;
     let truncated = false;
@@ -272,23 +279,35 @@ function diffTrees(cwd: string, maxBytes: number): Promise<{ content: Buffer; tr
     child.stdout.on("data", (chunk: Buffer) => {
       if (bytes < maxBytes) {
         const part = chunk.subarray(0, maxBytes - bytes);
-        chunks.push(part); bytes += part.length;
+        chunks.push(part);
+        bytes += part.length;
       }
-      if (chunk.length > 0 && bytes >= maxBytes) { truncated = true; child.kill("SIGTERM"); }
+      if (chunk.length > 0 && bytes >= maxBytes) {
+        truncated = true;
+        child.kill("SIGTERM");
+      }
     });
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-2000); });
     child.once("error", (err) => { clearTimeout(timer); reject(err); });
     child.once("close", (code) => {
       clearTimeout(timer);
-      if (!truncated && code !== 0 && code !== 1) reject(new Error(`Cannot collect turn diff: ${stderr}`));
-      else resolve({ content: Buffer.concat(chunks), truncated });
+      if (!truncated && (code === null || !allowedExitCodes.has(code))) {
+        reject(new Error(`Cannot collect turn diff: ${stderr}`));
+      } else {
+        resolve({ content: Buffer.concat(chunks), truncated });
+      }
     });
   });
 }
 
-/** Only selected paths are copied. Symlinks are preserved, never followed into external files. */
-export async function collectTurnPatch(cwd: string, baselineRef: string | undefined, turnChangedFiles: string[], maxBytes = 512 * 1024): Promise<string> {
+/** Generate a bounded unified patch natively via `git diff` without temp directory copies. */
+export async function collectTurnPatch(
+  cwd: string,
+  baselineRef: string | undefined,
+  turnChangedFiles: string[],
+  maxBytes = 512 * 1024,
+): Promise<string> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("maxBytes must be a positive safe integer");
   const { root, error } = await probe(cwd);
   if (error) throw new Error(error);
@@ -296,54 +315,60 @@ export async function collectTurnPatch(cwd: string, baselineRef: string | undefi
   const files = [...new Set(turnChangedFiles)];
   for (const file of files) {
     const relative = path.relative(root, path.resolve(root, file));
-    if (!file || !relative || path.isAbsolute(file) || relative === ".." || relative.startsWith(`..${path.sep}`)) throw new Error("Invalid turn diff path");
+    if (!file || !relative || path.isAbsolute(file) || relative === ".." || relative.startsWith(`..${path.sep}`)) {
+      throw new Error("Invalid turn diff path");
+    }
   }
   if (!files.length) return "";
-  const temp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "commandcodex-turn-"));
-  const before = path.join(temp, "a");
-  const after = path.join(temp, "b");
-  let budget = Math.max(1024 * 1024, maxBytes * 8);
-  let omitted = false;
-  try {
-    await fs.promises.mkdir(before);
-    await fs.promises.mkdir(after);
-    const entries = new Map<string, { mode: string; oid: string; size: number }>();
-    if (baselineRef) {
-      const ref = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baselineRef}^{commit}`]);
-      if (!ref.ok) throw new Error(`Invalid turn baseline: ${ref.error}`);
-      const tree = await runGit(root, ["ls-tree", "-r", "-z", "-l", "--full-tree", ref.stdout.trim(), "--", ...files.map((file) => `:(literal)${file}`)]);
-      if (!tree.ok) throw new Error(tree.error);
-      for (const record of tree.stdout.split("\0").filter(Boolean)) {
-        const tab = record.indexOf("\t");
-        const [mode, type, oid, size] = record.slice(0, tab).split(/\s+/);
-        if (type === "blob") entries.set(record.slice(tab + 1), { mode, oid, size: Number(size) });
-        else omitted = true;
+
+  const parts: Buffer[] = [];
+  let remaining = maxBytes;
+  let truncated = false;
+
+  const trackedSet = new Set<string>();
+  if (baselineRef) {
+    const ref = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baselineRef}^{commit}`]);
+    if (!ref.ok) throw new Error(`Invalid turn baseline: ${ref.error}`);
+    const refSha = ref.stdout.trim();
+    const tree = await runGit(root, [
+      "ls-tree", "-r", "--name-only", "-z", refSha, "--", ...files.map((file) => `:(literal)${file}`),
+    ]);
+    if (!tree.ok) throw new Error(tree.error);
+    for (const entry of tree.stdout.split("\0").filter(Boolean)) trackedSet.add(entry);
+
+    if (trackedSet.size > 0) {
+      const res = await runGitDiffStream(
+        root,
+        ["diff", "--binary", "--no-ext-diff", "--no-textconv", refSha, "--", ...[...trackedSet].sort().map((file) => `:(literal)${file}`)],
+        remaining,
+      );
+      if (res.content.length > 0) {
+        parts.push(res.content);
+        remaining = Math.max(0, remaining - res.content.length);
       }
+      if (res.truncated) truncated = true;
     }
-    for (const file of files) {
-      const entry = entries.get(file);
-      let stat: fs.Stats | undefined;
-      try { stat = await fs.promises.lstat(path.join(root, file)); }
-      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
-      const cost = (entry?.size ?? 0) + (stat?.size ?? 0);
-      if (cost > budget || (stat && !stat.isFile() && !stat.isSymbolicLink() && !stat.isDirectory())) { omitted = true; continue; }
-      budget -= cost;
-      if (entry) {
-        const { stdout } = await execFileAsync("git", ["cat-file", "blob", entry.oid], { cwd: root, encoding: "buffer", timeout: 5000, maxBuffer: Math.max(1024, entry.size + 1) });
-        const target = path.join(before, file);
-        await fs.promises.mkdir(path.dirname(target), { recursive: true });
-        if (entry.mode === "120000") await fs.promises.symlink(stdout.toString("utf8"), target);
-        else { await fs.promises.writeFile(target, stdout); await fs.promises.chmod(target, entry.mode === "100755" ? 0o755 : 0o644); }
-      }
-      if (stat) {
-        const target = path.join(after, file);
-        await fs.promises.mkdir(path.dirname(target), { recursive: true });
-        if (stat.isSymbolicLink()) await fs.promises.symlink(await fs.promises.readlink(path.join(root, file)), target);
-        else if (stat.isFile()) { await fs.promises.copyFile(path.join(root, file), target); await fs.promises.chmod(target, stat.mode & 0o777); }
-        else await fs.promises.mkdir(target, { recursive: true });
-      }
+  }
+
+  for (const file of files) {
+    if (trackedSet.has(file)) continue;
+    if (remaining <= 0) { truncated = true; break; }
+    let stat: fs.Stats | undefined;
+    try { stat = await fs.promises.lstat(path.join(root, file)); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+    if (!stat || (!stat.isFile() && !stat.isSymbolicLink())) continue;
+    const res = await runGitDiffStream(
+      root,
+      ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", file],
+      remaining,
+      new Set([0, 1]),
+    );
+    if (res.content.length > 0) {
+      parts.push(res.content);
+      remaining = Math.max(0, remaining - res.content.length);
     }
-    const diff = await diffTrees(temp, maxBytes);
-    return limitPatch(diff.content, maxBytes, diff.truncated || omitted);
-  } finally { await fs.promises.rm(temp, { recursive: true, force: true }); }
+    if (res.truncated) { truncated = true; break; }
+  }
+
+  return limitPatch(Buffer.concat(parts), maxBytes, truncated);
 }

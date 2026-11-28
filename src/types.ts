@@ -293,4 +293,6 @@ export interface AppConfig {
   maxWaitSeconds: number;
   defaultTimeoutSeconds: number;
   defaultModel?: string;
+  maxBriefChars?: number;
+  executorCharter?: string;
 }

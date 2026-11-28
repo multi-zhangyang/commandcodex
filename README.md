@@ -15,17 +15,17 @@
 
 但如果你把每次调用都做成“一次性子代理”，就会出现两个很蠢的问题：**每次派活 Codex 都要开新 Session 从零重读整个仓库**；或者恢复昨天的旧 `agy` 对话时，**找不到昨天已经培养好默契的那条 Codex Session**。
 
-**`commandcodex` v0.5 采用「1 对 1 粘性结对搭档」模型**：
+**`commandcodex` v0.6 采用「AGY 主脑节流 + 铁腕控剑（1 对 1 粘性结对）」模型**：
 
+> **为什么这么设计？** Antigravity（Gemini）聪明、懂人话、替用户着想但**额度金贵**；Codex CLI 后端编码与代码审查硬核、**额度充裕**，却容易“防御性过度编码”、不够发散也不替人着想。`commandcodex` 让 **AGY 稳坐主脑掌舵省额度，把重度读仓/写码/跑测全压给 Codex 吃满缓存（90%+），同时用纪律铁律按住 Codex 不让它带偏节奏**。
+
+- **首轮自动注入「执行官纪律铁律（Executor Charter）」+ 反带偏规则**：新建 Codex 会话首轮自动附带极简纪律约束（严禁防御性过度编码、严禁未经要求加哈希/审计壳子、严禁说教推诿、回复极简），后续轮次走 Prompt Cache 零负担；[AGENTS.md](./plugin/rules/AGENTS.md) 与 [SKILL.md](./plugin/skills/cli-supervisor/SKILL.md) 明确要求 AGY 把读仓与实现外包给 Codex、严格审核并打回臃肿设计。
+- **极简 `JobBrief` 瘦身 + 告别轮询空转**：运行态与完成态返回体大幅砍掉冗余长命令刷屏（默认摘要上限 `COMMANDCODEX_MAX_BRIEF_CHARS=3000`，完整原文留盘按需 `worker_inspect`）；释放 `COMMANDCODEX_MAX_WAIT_SECONDS` 上限至 `300s`，配合 AGY `schedule` 退避唤醒，不再连打十几次 `worker_wait` 烧主脑额度。
 - **1:1 对话级持久绑定（`agy conversation_id ⇄ codex session_id`）**：
-  - 新开一个 `agy` 对话 → 首次调用自动新建一条 Codex Session，并持久化写入 `~/.commandcodex/bindings.json`（支持跨进程文件锁、严格 1:1 唯一性校验与损坏备份保护）。
-  - 同一个 `agy` 对话里继续推进第 2、3、10、50 轮 → **全部自动 `codex exec resume` 续聊同一个搭档 Session**，完整保留上下文与 Prompt Cache（实测持续对话缓存命中率可达 90%+）。
-  - 下次通过 `agy -c` / `agy -r` 回到旧对话 → **`SessionStart` Hook** 启动时自动提示已恢复的 1:1 绑定与上一轮进度，继续直接沿用原 Codex Session。
-- **首轮结构化交底（`context_packet`）+ 改动边界提醒（`allowed_paths`）**：对话中途首次接入 Codex 时可通过 `context_packet` 一次性交齐目标、已拍板约束与验证命令（续聊不重复注入）；传入 `allowed_paths` 可自动标出越界文件 `unexpected_changed_files`。
-- **分支基线评审 + 结构化裁决 + 推理钻取**：`worker_review` 支持 `base_ref`（解析 `merge-base` + 未提交改动）并输出校验后的 `review_result`（`APPROVE | REQUEST_CHANGES | INCOMPLETE` + `findings`）；支持按轮 `reasoning_effort`（`low | medium | high | xhigh`）与 `worker_inspect(section="reasoning")` 按需查看思考链。
-- **零副作用回合基线 + 不可变每轮 Patch（`turn_diff`）**：每轮前通过只读 `git stash create` / `HEAD` 记录基线 SHA（不污染 `git stash list`），结束后持久化本轮 `turn.patch`，可用 `worker_inspect(section="turn_diff")` 或 `commandcodex diff <job_id>` 回看历史某轮独立改动。
-- **MCP 实时进度推送 + HUD 多轮看板 + 累计缓存统计**：`worker_send` / `worker_review` / `worker_wait` 支持 MCP `notifications/progress` 节流推送；`commandcodex watch`、`history` 与 `sessions` 实时显示累计 Token 与加权缓存命中率；`history` 默认返回紧凑时间线保护主脑上下文。
-- **`PreToolUse` + `SessionStart` 双 Hook 自动绑定 + 极薄抗变动适配**：支持 `inherit` / `read-only` / `workspace-write` / `bypass` 权限预设，兼容 `agy` CLI 与 Antigravity 2.0 IDE，并支持 `~/.commandcodex/workers.json` 零代码扩展其他 CLI。
+  - 新开 `agy` 对话首次调用自动建连并持久化 `~/.commandcodex/bindings.json`（跨进程文件锁、严格 1:1 唯一性与损坏备份保护）；后续第 2..N 轮及 `agy -c` / `agy -r` 恢复全部自动 `codex exec resume` 续聊（`SessionStart` Hook 自动提示恢复绑定）。
+- **纯 Git 原生本轮差量 & 零副作用回看（`turn_diff`）**：彻底去掉全仓文件哈希，直接以原生 `git diff` + 轻量 `lstat` 识别 `turn_changed_files` 与越界 `allowed_paths`，并用只读 `git stash create` / `HEAD` 基线直出每轮不可变 `turn.patch`（`worker_inspect(section="turn_diff")` / `commandcodex diff <job_id>`）。
+- **首轮结构化交底（`context_packet`）+ 分支基线裁决 + 推理钻取**：支持 `context_packet`、`worker_review(base_ref)` 结构化 `verdict + findings`、按轮 `reasoning_effort`、`worker_inspect(section="reasoning")`、MCP `notifications/progress` 进度推送、HUD 看板与 `commandcodex gc` 清理。
+- **极薄抗变动适配**：只依赖稳定的 `codex exec --json -` 与 `codex exec resume --json <session_id> -`，提供 `inherit` / `read-only` / `workspace-write` / `bypass` 权限预设，兼容 `agy` CLI 与 Antigravity 2.0 IDE，并支持 `~/.commandcodex/workers.json` 零代码扩展其他 CLI。
 
 ---
 
@@ -145,7 +145,10 @@ commandcodex takeover [job_id]              # 安全检查当前运行态并打�
 | `COMMANDCODEX_BINDINGS_FILE` | `~/.commandcodex/bindings.json` | 1:1 对话绑定文件持久化路径 |
 | `COMMANDCODEX_RUNS_DIR` | `~/.commandcodex/runs` | 运行事件流与产物落盘目录 |
 | `COMMANDCODEX_MAX_LOG_BYTES` | `10485760` (10 MiB) | 单个任务 `events.jsonl` / `stderr.log` 的最大字节上限 |
-| `COMMANDCODEX_DEFAULT_WAIT_SECONDS` | `45` | Auto-Async 默认同步等待秒数（上限 55s） |
+| `COMMANDCODEX_DEFAULT_WAIT_SECONDS` | `45` | Auto-Async 默认同步等待秒数 |
+| `COMMANDCODEX_MAX_WAIT_SECONDS` | `55` | 单次 `wait_seconds` 上限（可配范围 `5..300`） |
+| `COMMANDCODEX_MAX_BRIEF_CHARS` | `3000` | 返回给主脑的 `last_message` 最大字符数（完整全文用 `worker_inspect` 读取） |
+| `COMMANDCODEX_EXECUTOR_CHARTER` | 内置精悍约束 | 新建会话首轮注入的执行官纪律铁律（防防御性过度编码/说教，传 `off` 可禁用） |
 | `COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS` | `900` | 单次任务硬超时秒数 |
 | `COMMANDCODEX_DEFAULT_MODEL` | 空 | 可选默认模型覆盖 |
 | `COMMANDCODEX_WORKERS_FILE` | `~/.commandcodex/workers.json` | 通用可配置 CLI Worker 清单路径 |

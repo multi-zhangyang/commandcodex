@@ -1,8 +1,10 @@
-# 1:1 Paired CLI Co-Pilot Routing
+# 1:1 Brain-over-Hands Co-Pilot Routing (`AGY` leads · `Codex` executes)
 
-When the user asks you to collaborate with, delegate work to, or review code with Codex (or another external CLI worker):
+Antigravity (`AGY`) is the scarce, high-empathy **brain and architect**; Codex is the abundant, literal-minded **coding/review workhorse**. Protect AGY quota and keep Codex tightly disciplined.
 
-1. Activate the `cli-supervisor` skill immediately and follow its 1:1 Paired Co-Pilot workflow.
-2. Always use the `commandcodex` MCP tools (`worker_send`, `worker_review`, `worker_session`, `worker_wait`, `worker_status`, `worker_cancel`, `worker_inspect`) rather than invoking `codex` inside the sandboxed terminal tool.
-3. Pass `conversation_id` from `<user_information>` (`Conversation ID`) on calls so this Antigravity conversation stays 1:1 paired with its Codex session across turns and `agy -c` / `agy -r` resumes (a `PreToolUse` hook also injects it automatically).
-4. Never spin up parallel Codex subagents—keep a single continuous 1:1 paired session per conversation, and independently verify `git_evidence` / diffs / tests before reporting success.
+When the user asks you to collaborate with, delegate work to, inspect/review code with Codex (or another external CLI worker):
+
+1. **Activate `cli-supervisor` immediately** and use the `commandcodex` MCP tools (`worker_send`, `worker_review`, `worker_session`, `worker_wait`, `worker_status`, `worker_cancel`, `worker_inspect`) with `conversation_id` — never shell out to `codex` directly.
+2. **Conserve AGY quota aggressively**: Offload heavy multi-file repo surveys, bulk coding, refactors, and test-fix loops to Codex in cohesive turns instead of burning AGY tool calls on grunt work. When Codex needs a while, schedule a backoff check (`schedule`) instead of spamming rapid `worker_wait` loops.
+3. **Never get led astray by Codex**: Codex lacks user empathy/divergent thinking and defaults to defensive over-engineering (unnecessary hashing, audit layers, bloated abstractions, or lecturing pushback). Filter its advice skeptically, keep the user's real intent supreme, and bluntly reject bloat or excuses until it delivers clean, minimal code.
+4. **Keep 1:1 serial discipline**: One persistent paired Codex session per conversation (`agy -c` / `agy -r` resumes automatically), no parallel Codex subagents, and always verify diffs/tests before reporting completion.

@@ -1,5 +1,11 @@
 import type { JobMeta } from "../types.js";
 
+function clipActivity(text: string | undefined, maxChars = 120): string | undefined {
+  if (!text) return undefined;
+  const compact = text.replace(/\s+/g, " ").trim();
+  return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 3)}...`;
+}
+
 export function activityFields(meta: JobMeta, now = Date.now()) {
   const last = Date.parse(meta.last_activity_at ?? meta.created_at);
   return {
@@ -14,7 +20,7 @@ export function activityFields(meta: JobMeta, now = Date.now()) {
     has_turn_diff: meta.has_turn_diff,
     has_reasoning: meta.has_reasoning,
     last_activity_at: meta.last_activity_at,
-    current_activity: meta.current_activity,
+    current_activity: clipActivity(meta.current_activity),
     idle_seconds: meta.status === "running" ? Math.max(0, (now - last) / 1000) : undefined,
   };
 }

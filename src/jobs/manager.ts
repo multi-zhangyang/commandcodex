@@ -43,8 +43,13 @@ import type {
   WorkerHandle,
 } from "../types.js";
 
-const MAX_BRIEF_MESSAGE_CHARS = 6000;
-const MAX_BRIEF_DIFF_STAT_CHARS = 3000;
+const DEFAULT_MAX_BRIEF_MESSAGE_CHARS = 3000;
+const MAX_BRIEF_DIFF_STAT_CHARS = 1500;
+
+function clipLabel(value: string, maxChars: number): string {
+  const compact = value.replace(/\s+/g, " ").trim();
+  return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 3)}...`;
+}
 export type ProgressListener = (brief: JobBrief) => void | Promise<void>;
 
 interface ActiveJob {
@@ -949,6 +954,9 @@ export class JobManager {
             params.reviewInput.focus, active.meta.review_scope, params.reviewInput.structured !== false);
         }
         if (!resume && params.contextPacket) params.prompt = `${formatContextPacket(params.contextPacket)}\n\n${params.prompt}`;
+        if (!resume && params.kind === "send" && this.config.executorCharter) {
+          params.prompt = `${this.config.executorCharter}\n\n${params.prompt}`;
+        }
         this.store.writeMeta(active.meta);
         fs.writeFileSync(this.store.artifactPath(jobId, "prompt.md"), params.prompt, "utf8");
         if (resume && existingBinding && !active.before.error) {
@@ -1250,7 +1258,7 @@ export class JobManager {
         resumeHint = [resumeHint, `Changes outside allowed_paths: ${gitEvidence.unexpected_changed_files.join(", ")}. ` +
           `${patchHint}compare with git diff ${active.meta.turn_baseline_ref ?? "HEAD"} -- ${paths} before choosing any rollback.`].filter(Boolean).join("\n");
       }
-      const boundedMsg = truncateHead(fullMessage, MAX_BRIEF_MESSAGE_CHARS);
+      const boundedMsg = truncateHead(fullMessage, this.config.maxBriefChars ?? DEFAULT_MAX_BRIEF_MESSAGE_CHARS);
       const takeover = active.meta.session_id
         ? active.driver.takeoverCommand(active.meta.session_id, active.meta.cwd)
         : "";
@@ -1271,7 +1279,7 @@ export class JobManager {
         exit_code: active.meta.exit_code,
         usage: active.meta.usage,
         git_evidence: gitEvidence,
-        commands_run: snap.commandsRun.slice(-15),
+        commands_run: snap.commandsRun.slice(-8).map((c) => clipLabel(c, 120)),
         last_message: boundedMsg.content || undefined,
         last_message_truncated: boundedMsg.truncated || undefined,
         logs_truncated: active.meta.logs_truncated || undefined,
@@ -1370,15 +1378,14 @@ export class JobManager {
       duration_ms: Date.now() - active.startedAtMs,
       usage: active.meta.usage ?? snap.usage,
       logs_truncated: active.meta.logs_truncated || undefined,
-      commands_run: snap.commandsRun.slice(-10),
-      recent_activity: snap.recentActivity.slice(-10),
+      commands_run: snap.commandsRun.slice(-3).map((c) => clipLabel(c, 100)),
+      recent_activity: [...new Set(snap.recentActivity)].slice(-3).map((a) => clipLabel(a, 120)),
       errors: snap.errors.length > 0 ? snap.errors : undefined,
       takeover_command: takeover || undefined,
       watch_command: `commandcodex watch ${active.meta.job_id}`,
       artifacts_dir: this.store.runDir(active.meta.job_id),
       hint:
-        "Paired worker turn is still running (Auto-Async deferral). " +
-        "Use worker_wait(job_id) to wait for completion, worker_status(job_id) to poll, or worker_cancel(job_id) to abort.",
+        "Still running. Avoid rapid polling: for heavy tasks, schedule a 60-180s backoff or use longer wait_seconds before calling worker_wait.",
     };
   }
 

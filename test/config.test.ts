@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { loadConfig, loadGenericWorkerConfigs } from "../src/config.js";
+import { DEFAULT_EXECUTOR_CHARTER, loadConfig, loadGenericWorkerConfigs } from "../src/config.js";
 import { CodexExecDriver } from "../src/drivers/codex.js";
 import { createDriverRegistry } from "../src/drivers/registry.js";
 
@@ -117,4 +117,33 @@ test("workspace-write and shared state-home configuration are explicit", () => {
   assert.equal(config.defaultPermissionMode, "workspace-write");
   assert.equal(config.bindingsFile, "/tmp/cc-home/bindings.json");
   assert.equal(config.runsDir, "/tmp/cc-home/runs");
+});
+
+test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.executorCharter, DEFAULT_EXECUTOR_CHARTER);
+  assert.equal(defaults.maxBriefChars, 3000);
+  assert.equal(defaults.maxWaitSeconds, 55);
+
+  for (const offVal of ["off", "FALSE", "none", "0", "   "]) {
+    assert.equal(loadConfig({ COMMANDCODEX_EXECUTOR_CHARTER: offVal }).executorCharter, undefined);
+  }
+
+  const custom = loadConfig({
+    COMMANDCODEX_EXECUTOR_CHARTER: "Keep diffs minimal.",
+    COMMANDCODEX_MAX_BRIEF_CHARS: "1200",
+    COMMANDCODEX_MAX_WAIT_SECONDS: "180",
+    COMMANDCODEX_DEFAULT_WAIT_SECONDS: "120",
+  });
+  assert.equal(custom.executorCharter, "Keep diffs minimal.");
+  assert.equal(custom.maxBriefChars, 1200);
+  assert.equal(custom.maxWaitSeconds, 180);
+  assert.equal(custom.defaultWaitSeconds, 120);
+
+  const clamped = loadConfig({
+    COMMANDCODEX_MAX_WAIT_SECONDS: "999",
+    COMMANDCODEX_MAX_BRIEF_CHARS: "50",
+  });
+  assert.equal(clamped.maxWaitSeconds, 300);
+  assert.equal(clamped.maxBriefChars, 500);
 });

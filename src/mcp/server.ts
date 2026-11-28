@@ -49,7 +49,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "0.5.0",
+    version: "0.6.0",
   });
 
   server.tool(
@@ -84,9 +84,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       wait_seconds: z
         .number()
         .min(0)
-        .max(55)
+        .max(300)
         .optional()
-        .describe("Max seconds to wait before returning running status (default 45, max 55)."),
+        .describe("Max seconds to wait before returning running status (default 45, capped by COMMANDCODEX_MAX_WAIT_SECONDS default 55..300)."),
       timeout_seconds: z
         .number()
         .min(10)
@@ -157,9 +157,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       wait_seconds: z
         .number()
         .min(0)
-        .max(55)
+        .max(300)
         .optional()
-        .describe("Max seconds to wait before deferring (default 45, max 55)."),
+        .describe("Max seconds to wait before deferring (default 45, capped by COMMANDCODEX_MAX_WAIT_SECONDS default 55..300)."),
     },
     async (args, extra) => {
       const progress = createProgressReporter(extra);
@@ -246,9 +246,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       wait_seconds: z
         .number()
         .min(1)
-        .max(55)
+        .max(300)
         .optional()
-        .describe("Max seconds to wait (default 45, max 55)."),
+        .describe("Max seconds to wait (default 45, capped by COMMANDCODEX_MAX_WAIT_SECONDS default 55..300)."),
     },
     async (args, extra) => {
       const progress = createProgressReporter(extra);

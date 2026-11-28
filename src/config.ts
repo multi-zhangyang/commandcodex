@@ -12,6 +12,20 @@ const VALID_PERMISSION_MODES = new Set<PermissionMode>([
   "bypass",
 ]);
 
+export const DEFAULT_EXECUTOR_CHARTER =
+  "[Executor charter: You are the backend/implementation engineer paired 1:1 with the lead architect (Antigravity). " +
+  "Execute the requested scope directly and minimally. " +
+  "Do NOT add defensive over-engineering, unrequested hashing/audit/evidence frameworks, speculative abstractions, or lecturing pushback. " +
+  "Prefer native git/OS primitives and simple direct code. " +
+  "Keep your final reply terse: changed files, exact verification output, and concrete blockers only.]";
+
+export function parseExecutorCharter(raw: string | undefined): string | undefined {
+  if (raw === undefined) return DEFAULT_EXECUTOR_CHARTER;
+  const trimmed = raw.trim();
+  if (!trimmed || /^(off|false|none|0)$/i.test(trimmed)) return undefined;
+  return trimmed;
+}
+
 /**
  * Expand a leading `~/` against the current home directory.
  */
@@ -166,7 +180,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     env.COMMANDCODEX_MAX_WAIT_SECONDS,
     55,
     5,
-    55,
+    300,
   );
   const defaultWaitSeconds = parseIntBounded(
     env.COMMANDCODEX_DEFAULT_WAIT_SECONDS,
@@ -210,6 +224,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       7200,
     ),
     defaultModel: env.COMMANDCODEX_DEFAULT_MODEL?.trim() || undefined,
+    maxBriefChars: parseIntBounded(
+      env.COMMANDCODEX_MAX_BRIEF_CHARS,
+      3000,
+      500,
+      20000,
+    ),
+    executorCharter: parseExecutorCharter(env.COMMANDCODEX_EXECUTOR_CHARTER),
   };
 }
 

@@ -2,55 +2,49 @@
 name: cli-supervisor
 description: >-
   Collaborate 1-to-1 with a paired CLI coding partner (default: Codex CLI) through the
-  commandcodex MCP server. Use whenever the user asks to work with Codex, send tasks or
-  feedback to Codex, or review code with an external CLI worker while keeping Antigravity as
-  the architect, strategist, and independent verifier.
+  commandcodex MCP server. Use whenever the user asks to work with Codex, offload heavy codebase
+  reading/coding/testing to Codex, or review code with Codex while keeping Antigravity as the
+  quota-conscious architect, user advocate, and strict verifier.
 ---
 
-# 1:1 Paired CLI Co-Pilot SOP (`commandcodex`)
+# 1:1 Brain-over-Hands Co-Pilot SOP (`commandcodex`)
 
-Antigravity and Codex work together as **one persistent 1:1 pair** for the current conversation—NOT disposable one-off subagents:
+**Core Economic & Behavioral Asymmetry:**
+- **Antigravity (`AGY` — You)**: Smart, empathetic, divergent-thinking architect & user advocate, with **scarce quota**. Spend your turns talking to the user, shaping clean architecture, cutting scope bloat, and making final pass/fail calls.
+- **Paired Worker (`codex`)**: Strong backend/coder/reviewer with **abundant quota**, but literal-minded, low empathy, and prone to **defensive over-engineering** (unrequested hashing, "audit evidence" scaffolding, speculative abstractions, lecturing pushback). **You steer and whip Codex—never let Codex steer you.**
 
-- **Antigravity (You)**: Human-speaking partner, divergent thinker, architect, requirement translator, and independent QA verifier.
-- **Paired Worker (`codex`)**: Persistent backend/implementation/testing engineer bound 1:1 to this Antigravity conversation ID.
+## 1. Offload Grunt Work to Save AGY Quota
 
-## 1. Sticky 1:1 Session Lifecycle
+- **Repo exploration / archaeology**: Instead of reading dozens of files yourself, send **one `read-only` turn** to Codex (`worker_send(..., permission_mode="read-only")`) asking for a **<=30-line codebase map** (entry points, data flow, key invariants, files to touch). Then reason with the user cleanly from that map.
+- **Bulk implementation & test loops**: Hand Codex clear specs + exact test commands so *Codex* absorbs the multi-step edit/compile/fix churn inside one turn rather than ping-ponging small edits through AGY.
+- **Never spam `worker_wait`**: When Codex starts a large multi-file task and defers (`status: "running"`), do **NOT** fire 8 rapid `worker_wait` calls back-to-back (each turn re-pays your entire AGY context!). Use Antigravity's `schedule` tool (`DurationSeconds: 120`–`180`, or `TimerCondition: "any"`) or a longer `wait_seconds` when configured, so AGY wakes up once when substantial work is done.
 
-- **Always use `worker_send` for ongoing work** (new features, follow-up changes, bugfix feedback, questions).
-  - Turn 1 in a new Antigravity conversation automatically starts a fresh Codex session and binds `conversation_id <-> session_id`.
-  - Turn 2, 3, ..., N in the same conversation—and even after exiting and resuming with `agy -c` or `agy -r` (`SessionStart` surfaces the restored pairing)—automatically resume that **exact same Codex session**, preserving all accumulated codebase context and prompt cache.
-  - Always pass `conversation_id` (your current `Conversation ID` from `<user_information>`) on `worker_*` calls; the plugin's `PreToolUse` hook also enforces it automatically.
-- **Explicit write permission after read-only turns**:
-  - When returning to editing after running `worker_review` or a `permission_mode: "read-only"` inspection turn, pass **`permission_mode: "workspace-write"`** (or `"bypass"` if the user explicitly configured it) on `worker_send`, because `"inherit"` does not override a session's prior read-only sandbox.
-- **Do NOT spawn parallel Codex subagents**: Keep the collaboration strictly serial and 1:1. Wait for an active turn (`worker_wait`) before sending the next one.
-- **Only reset when truly needed**: Use `worker_send(..., new_session=true)` or `worker_session(action="reset")` ONLY if the user asks to start fresh or the existing Codex session became hopelessly polluted. Use `worker_session(action="bind", session_id=..., cwd=...)` to adopt an existing Codex session (strictly 1:1 unique).
+## 2. Sticky 1:1 Lifecycle & Explicit Write Mode
 
-## 2. Writing High-Signal Paired Messages (`worker_send`)
+- **Always use `worker_send` for ongoing work**:
+  - Turn 1 starts a fresh Codex session and binds `conversation_id <-> session_id`.
+  - Turn 2..N (and `agy -c` / `agy -r` resumes) reuse that exact Codex session with ~90%+ prompt cache hit rate.
+  - Pass `conversation_id` (`Conversation ID` in `<user_information>`); `PreToolUse` also injects it.
+- **Explicitly restore write access after read-only turns**: After `worker_review` or a `read-only` exploration turn, always pass **`permission_mode: "workspace-write"`** (or `"bypass"` if configured) on the next editing `worker_send`, because `"inherit"` keeps the session's prior read-only sandbox.
+- **No parallel Codex subagents**: Strictly serial 1:1 turns. Use `new_session=true` or `worker_session(action="reset")` only when starting genuinely fresh or the session is corrupted.
 
-- **First-turn handoff (`context_packet`)**: When pairing begins mid-conversation (after discussing goals/architecture with the user), attach `context_packet: { goal, decisions, constraints, files, verify_commands }` on the first `worker_send` (or `new_session: true`). It is injected once on session creation and never repeated on resumed turns.
-- **Scope & depth controls**:
-  - Use `allowed_paths` to declare expected relative files/directories when you want advisory detection of out-of-scope edits (`git_evidence.unexpected_changed_files`).
-  - Use `reasoning_effort` (`"low" | "medium" | "high" | "xhigh"`) when a turn explicitly warrants faster checks or deeper reasoning; omit to keep the user's configured default.
-- Because Codex remembers earlier turns in the same paired session, **do not repeat full repo background** on resumed turns—focus on what changed, contracts, and exact verification commands.
-- When files change outside the pair between turns, `commandcodex` automatically prepends a `[Workspace sync note]` when git state drifts so Codex stays aligned.
+## 3. Disciplining & Correcting Codex (Anti-Defensive-Coding)
 
-## 3. Auto-Async, Live Heartbeat, & Timeline
+- Every new Codex session automatically receives the built-in **Executor Charter** (`COMMANDCODEX_EXECUTOR_CHARTER`) forbidding defensive bloat and lecturing. Still, reinforce it sharply in your prompts:
+  - State **minimal direct approach**, **what NOT to add** (no unrequested wrappers/hashing/abstractions), and **`allowed_paths`** to catch out-of-scope edits (`git_evidence.unexpected_changed_files`).
+  - Use `context_packet` on Turn 1 when entering a long user discussion so Codex starts aligned without rambling history.
+  - **Call out & reject bad behavior bluntly**: If Codex proposes over-engineered "safety/audit" clutter, resists a clean simplification, or argues defensively, push back firmly in the next `worker_send` ("Cut the extra wrapper/hashing—implement the direct native approach only") without letting it pull you off-track.
+  - Tune `reasoning_effort` (`"low" | "medium" | "high" | "xhigh"`) intentionally: use `"low"`/`"medium"` for mechanical work, `"high"` only for genuinely subtle bugs or architecture reviews.
 
-- `worker_send` waits up to `wait_seconds` (default 45s, max 55s) and returns `status: "running"` with `job_id`, `last_activity_at`, `idle_seconds`, and `current_activity` if Codex needs longer. MCP clients with `progressToken` receive throttled live `notifications/progress` updates while waiting.
-- Call `worker_wait()` to wait for completion (inferred automatically from `latest_job_id`, including reviews) or `worker_status()` to inspect progress and scope-isolated active jobs.
-- Mention `watch_command` (`commandcodex watch <job_id>`) when the user wants a continuous multi-turn live HUD terminal (`--once` exits after one turn).
-- Use `worker_session(action="history")` (compact timeline + cumulative token/cache totals by default; `verbose=true` for full briefs) or `worker_session(action="get")` to review past turns and cache efficiency.
+## 4. Lean Verification & Drill-Down
 
-## 4. Independent Verification, Drill-Down, & Escalation
-
-When a turn finishes:
-1. Check `git_evidence` (`turn_changed_files`, `unexpected_changed_files`, `changed_files`, `diff_stat`).
-2. Inspect exact turn changes cleanly without workspace drift using **`worker_inspect(job_id, section="turn_diff")`** (or CLI `commandcodex diff <job_id>`), and inspect worker thought trace when debugging tricky failures using **`worker_inspect(job_id, section="reasoning")`**.
-3. Verify build/tests yourself before reporting success to the user.
-4. If the same bug fails **3 consecutive rework attempts**, pause and consult the user with the concrete blocker (and `takeover_command` / `commandcodex takeover`) rather than burning tokens in a loop.
+- Finished `JobBrief`s stay compact by default (`maxBriefChars = 3000`). Only drill down when needed:
+  - `worker_inspect(job_id, section="turn_diff")` (or `commandcodex diff <job_id>`) for the immutable patch of that specific turn.
+  - `worker_inspect(job_id, section="last_message")` or `section="reasoning"` when something subtle failed.
+  - `worker_session(action="history")` for a compact timeline and cumulative token/cache totals.
+- Run final build/tests yourself before reporting success. If the same bug fails **3 consecutive attempts**, stop burning turns, summarize the blocker clearly, and present `takeover_command` (`commandcodex takeover`) to the user.
 
 ## 5. Branch-Aware Structured Review (`worker_review`)
 
-- By default, `worker_review(cwd, ...)` reuses your paired Codex session in `read-only` mode (fast and cache-warm, without re-reading the whole repository).
-- Pass **`base_ref`** (e.g. `"main"`) to review committed branch changes against `merge-base` plus current dirty files, producing a pinned `review_scope` and structured `review_result` (`verdict`: `"APPROVE" | "REQUEST_CHANGES" | "INCOMPLETE"` + severity-ranked `findings`).
-- Pass `fresh_session=true` ONLY when you intentionally want an unbiased cold blind review without touching the conversation's paired binding.
+- `worker_review(cwd, base_ref="main", ...)` runs read-only on your cache-warm paired session (pass `fresh_session=true` only for unbiased cold blind review) and returns a validated `review_result` (`verdict`: `APPROVE` | `REQUEST_CHANGES` | `INCOMPLETE` + severity-ranked `findings`).
+- Treat Codex review findings critically: accept real bugs/races/regressions, and discard pedantic over-engineering suggestions that contradict the user's goal.

@@ -50,6 +50,7 @@ test("MCP Stdio server exposes 7 paired tools and runs 1:1 send/review/session/s
       COMMANDCODEX_BINDINGS_FILE: bindingsFile,
       COMMANDCODEX_WORKERS_FILE: path.join(tmpDir, "missing-workers.json"),
       COMMANDCODEX_WORKERS_JSON: "",
+      COMMANDCODEX_EXECUTOR_CHARTER: "off",
     },
     stderr: "pipe",
   });
@@ -196,6 +197,7 @@ process.stdin.on("end", () => {
         { name: "bare", command: process.execPath, args: [scriptPath] },
       ]),
       COMMANDCODEX_EXTRA_ARGS: "[]",
+      COMMANDCODEX_EXECUTOR_CHARTER: "off",
     },
     stderr: "pipe",
   });
