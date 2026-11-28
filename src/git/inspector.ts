@@ -48,48 +48,73 @@ async function probe(cwd: string) {
 export interface WorkspaceSnapshot {
   is_git_repo: boolean;
   root?: string;
-  files: Record<string, string>;
   head?: string;
+  baseline?: string;
   status?: string;
+  untracked: Record<string, string>;
   error?: string;
 }
 
-async function fileState(root: string, file: string): Promise<string> {
+/** Paths whose state cannot be diffed against baseline commit: untracked files, or all dirty paths when HEAD is unborn. */
+function snapshotStatPaths(porcelain: string, hasHead: boolean): string[] {
+  if (!hasHead) return parseStatusFiles(porcelain);
+  const entries = porcelain.split("\0");
+  const files = new Set<string>();
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.length < 4) continue;
+    const xy = entry.slice(0, 2);
+    if (xy === "??") files.add(entry.slice(3));
+    if (/[RC]/.test(xy)) i++;
+  }
+  return [...files].sort();
+}
+
+async function statSignature(root: string, file: string): Promise<string> {
   const absolute = path.join(root, file);
   try {
-    const stat = await fs.promises.lstat(absolute);
+    const stat = await fs.promises.lstat(absolute, { bigint: true });
     const mode = stat.mode.toString(8);
     if (stat.isSymbolicLink()) return `link:${mode}:${await fs.promises.readlink(absolute)}`;
     if (!stat.isFile()) return `other:${mode}`;
-    const hash = crypto.createHash("sha256");
-    for await (const chunk of fs.createReadStream(absolute)) hash.update(chunk);
-    return `file:${mode}:${hash.digest("hex")}`;
+    return `file:${mode}:${stat.size}:${stat.mtimeNs}`;
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return "missing";
-    throw new Error(`Cannot snapshot ${JSON.stringify(file)}: ${err instanceof Error ? err.message : String(err)}`);
+    throw new Error(`Cannot stat ${JSON.stringify(file)}: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-/** Hash tracked and nonignored untracked files, including already dirty files. */
+/** Collect Git-native workspace state without reading or hashing full-repo file contents. */
 export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSnapshot> {
   const { root, error } = await probe(cwd);
-  const snapshot: WorkspaceSnapshot = { is_git_repo: Boolean(root), root, files: Object.create(null), error };
+  const snapshot: WorkspaceSnapshot = { is_git_repo: Boolean(root), root, untracked: Object.create(null), error };
   if (!root) return snapshot;
-  const [listed, status, head] = await Promise.all([
-    runGit(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]),
+  const [status, head] = await Promise.all([
     runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
     runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]),
   ]);
   snapshot.status = status.ok ? status.stdout : undefined;
   snapshot.head = head.ok ? head.stdout.trim() : undefined;
-  const errors = [listed.error, status.error].filter((value): value is string => Boolean(value));
+  const errors = [status.error].filter((value): value is string => Boolean(value));
   // A missing HEAD is normal before the first commit; other Git failures are not.
   if (!head.ok && head.stderr.trim()) errors.push(head.error!);
-  if (listed.ok) {
-    const files = [...new Set(listed.stdout.split("\0").filter(Boolean))].sort();
-    for (let i = 0; i < files.length; i += 16) {
-      await Promise.all(files.slice(i, i + 16).map(async (file) => {
-        try { snapshot.files[file] = await fileState(root, file); }
+
+  if (snapshot.head && status.ok) {
+    const trackedDirty = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
+    if (!trackedDirty.ok) errors.push(trackedDirty.error!);
+    else if (!trackedDirty.stdout) snapshot.baseline = snapshot.head;
+    else {
+      const created = await runGit(root, ["stash", "create"]);
+      if (!created.ok) errors.push(`Cannot capture turn baseline: ${created.error}`);
+      else snapshot.baseline = created.stdout.trim() || snapshot.head;
+    }
+  }
+
+  if (status.ok) {
+    const paths = snapshotStatPaths(status.stdout, Boolean(snapshot.head));
+    for (let i = 0; i < paths.length; i += 16) {
+      await Promise.all(paths.slice(i, i + 16).map(async (file) => {
+        try { snapshot.untracked[file] = await statSignature(root, file); }
         catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
       }));
     }
@@ -98,11 +123,25 @@ export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSn
   return snapshot;
 }
 
-export function workspaceDelta(before: WorkspaceSnapshot, after: WorkspaceSnapshot): string[] | undefined {
+export async function collectTurnChangedFiles(
+  before: WorkspaceSnapshot,
+  after: WorkspaceSnapshot,
+): Promise<string[] | undefined> {
   if (!before.is_git_repo || !after.is_git_repo || before.error || after.error || before.root !== after.root) return undefined;
-  return [...new Set([...Object.keys(before.files), ...Object.keys(after.files)])]
-    .filter((file) => (before.files[file] ?? "missing") !== (after.files[file] ?? "missing"))
-    .sort();
+  const changed = new Set<string>();
+  if (before.baseline) {
+    const diff = await runGit(before.root!, ["diff", "--no-renames", "--name-only", "-z", before.baseline, "--"]);
+    if (!diff.ok) return undefined;
+    for (const file of diff.stdout.split("\0")) {
+      if (file) changed.add(file);
+    }
+  }
+  for (const file of new Set([...Object.keys(before.untracked), ...Object.keys(after.untracked)])) {
+    if ((before.untracked[file] ?? "missing") !== (after.untracked[file] ?? "missing")) {
+      changed.add(file);
+    }
+  }
+  return [...changed].sort();
 }
 
 export async function collectGitEvidence(cwd: string): Promise<GitEvidence> {
@@ -141,8 +180,11 @@ export interface GitFingerprint { fingerprint: string; files: string[]; head?: s
 export function fingerprintSnapshot(snapshot: WorkspaceSnapshot): GitFingerprint | undefined {
   if (snapshot.error) throw new Error(snapshot.error);
   if (!snapshot.is_git_repo) return undefined;
-  const hash = crypto.createHash("sha256").update(`${snapshot.head ?? "unborn"}\0${snapshot.status ?? ""}`);
-  for (const name of Object.keys(snapshot.files).sort()) hash.update(JSON.stringify([name, snapshot.files[name]]));
+  const hash = crypto.createHash("sha256")
+    .update(`${snapshot.head ?? "unborn"}\0${snapshot.baseline ?? ""}\0${snapshot.status ?? ""}`);
+  for (const name of Object.keys(snapshot.untracked).sort()) {
+    hash.update(JSON.stringify([name, snapshot.untracked[name]]));
+  }
   return { fingerprint: hash.digest("hex").slice(0, 16), files: parseStatusFiles(snapshot.status ?? ""), head: snapshot.head };
 }
 

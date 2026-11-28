@@ -261,6 +261,92 @@ export function runDiff(config: AppConfig, jobId: string): number {
   return 0;
 }
 
+function dirSizeBytes(dirPath: string): number {
+  let total = 0;
+  try {
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) total += dirSizeBytes(full);
+      else if (entry.isFile()) total += fs.lstatSync(full).size;
+    }
+  } catch { /* Ignore unreadable entries when estimating freed space. */ }
+  return total;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/** Remove old run directories while protecting running jobs and binding-referenced jobs. */
+export function runGc(
+  config: AppConfig,
+  options: { keep?: number; days?: number; dryRun?: boolean } = {},
+): number {
+  if (!fs.existsSync(config.runsDir)) {
+    console.log(`No runs found in ${config.runsDir}`);
+    return 0;
+  }
+
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
+  const bindings = new BindingStore(config.bindingsFile).list();
+  const protectedIds = new Set<string>();
+  for (const b of bindings) {
+    if (b.last_job_id) protectedIds.add(b.last_job_id);
+    if (b.latest_job_id) protectedIds.add(b.latest_job_id);
+  }
+
+  const entries: Array<{ id: string; sortMs: number; seq: number; protected: boolean }> = [];
+  for (const dirent of fs.readdirSync(config.runsDir, { withFileTypes: true })) {
+    if (!dirent.isDirectory()) continue;
+    const id = dirent.name;
+    const meta = store.getMeta(id);
+    const stat = fs.lstatSync(path.join(config.runsDir, id));
+    const parsed = meta?.created_at ? Date.parse(meta.created_at) : Number.NaN;
+    const sortMs = Number.isFinite(parsed) ? parsed : stat.mtimeMs;
+    const isProtected = protectedIds.has(id) || meta?.status === "running";
+    entries.push({ id, sortMs, seq: meta?.timeline_sequence ?? 0, protected: isProtected });
+  }
+
+  entries.sort((a, b) => b.sortMs - a.sortMs || b.seq - a.seq || b.id.localeCompare(a.id));
+
+  const keepCount = options.keep ?? (options.days === undefined ? 50 : 0);
+  const cutoffMs = options.days !== undefined ? Date.now() - options.days * 86_400_000 : undefined;
+
+  let nonProtectedIdx = 0;
+  let kept = 0;
+  let protectedCount = 0;
+  const targets: string[] = [];
+
+  for (const entry of entries) {
+    if (entry.protected) {
+      protectedCount++;
+      continue;
+    }
+    const keepByCount = nonProtectedIdx < keepCount;
+    const keepByAge = cutoffMs !== undefined && entry.sortMs >= cutoffMs;
+    nonProtectedIdx++;
+    if (keepByCount || keepByAge) kept++;
+    else targets.push(entry.id);
+  }
+
+  let freedBytes = 0;
+  for (const id of targets) {
+    const dir = path.join(config.runsDir, id);
+    freedBytes += dirSizeBytes(dir);
+    if (!options.dryRun) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  const prefix = options.dryRun ? "[dry-run] Would remove" : "Removed";
+  console.log(
+    `${prefix} ${targets.length} old run(s), freed ${formatBytes(freedBytes)} (kept ${kept}, protected ${protectedCount}).`,
+  );
+  return 0;
+}
+
 /** Print a handoff only when no turn for this pairing/workspace is recorded as running. */
 export function runTakeover(config: AppConfig, explicitJobId?: string, conversationId?: string,
   registry: DriverRegistry = createDriverRegistry(config)): number {

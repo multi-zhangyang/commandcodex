@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
-import { formatUsage, runDiff, runHistory, runSessions, runWatch } from "../src/cli/watch.js";
+import { formatUsage, runDiff, runGc, runHistory, runSessions, runWatch } from "../src/cli/watch.js";
 import { loadConfig } from "../src/config.js";
 import { BindingStore } from "../src/store/binding-store.js";
 import { RunStore, aggregateConversationUsage } from "../src/store/run-store.js";
@@ -70,4 +70,47 @@ test("CLI diff and JSON history commands expose persisted patches and full-conve
   assert.equal(json.jobs.length, 1);
   assert.equal(json.usage_totals.total_input_tokens, 1000);
   assert.equal(json.usage_totals.cache_hit_rate, 0.13);
+});
+
+test("commandcodex gc removes old runs while protecting active and bound jobs", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-gc-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const config = loadConfig({ COMMANDCODEX_HOME: dir });
+  const store = new RunStore(config.runsDir);
+  const mkMeta = (job_id: string, created_at: string, status: JobMeta["status"] = "completed"): JobMeta => ({
+    job_id, worker: "codex", kind: "send", status, cwd: dir, session_id: "s1", conversation_id: "pair",
+    turn_number: 1, read_only: false, permission_mode: "workspace-write", created_at, updated_at: created_at,
+  });
+  store.createRun(mkMeta("oldest", "2026-11-01T00:00:00.000Z"), "oldest");
+  store.createRun(mkMeta("older-bound", "2026-11-02T00:00:00.000Z"), "older-bound");
+  store.createRun(mkMeta("active-run", "2026-11-03T00:00:00.000Z", "running"), "active");
+  store.createRun(mkMeta("newest", "2026-11-04T00:00:00.000Z"), "newest");
+  new BindingStore(config.bindingsFile).set({
+    conversation_id: "pair", worker: "codex", session_id: "s1", cwd: dir,
+    turn_count: 2, last_job_id: "older-bound", latest_job_id: "newest",
+    created_at: "2026-11-02T00:00:00.000Z", updated_at: "2026-11-04T00:00:00.000Z",
+  });
+
+  const dryLines: string[] = [];
+  const logMock = t.mock.method(console, "log", (line: string) => { dryLines.push(line); });
+  assert.equal(runGc(config, { keep: 0, dryRun: true }), 0);
+  assert.match(dryLines[0] ?? "", /Would remove 1 old run\(s\).*kept 0, protected 3/);
+  assert.equal(fs.existsSync(store.runDir("oldest")), true);
+  logMock.mock.restore();
+
+  const exec = promisify(execFile);
+  const env = {
+    ...process.env,
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_RUNS_DIR: config.runsDir,
+    COMMANDCODEX_BINDINGS_FILE: config.bindingsFile,
+    COMMANDCODEX_WORKERS_FILE: path.join(dir, "absent.json"),
+    COMMANDCODEX_WORKERS_JSON: "",
+  };
+  const res = await exec(process.execPath, ["dist/index.js", "gc", "--keep", "0"], { env });
+  assert.match(res.stdout, /Removed 1 old run\(s\)/);
+  assert.equal(fs.existsSync(store.runDir("oldest")), false);
+  assert.equal(fs.existsSync(store.runDir("older-bound")), true);
+  assert.equal(fs.existsSync(store.runDir("active-run")), true);
+  assert.equal(fs.existsSync(store.runDir("newest")), true);
 });

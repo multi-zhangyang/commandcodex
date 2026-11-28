@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
-import { collectGitEvidence, collectGitFingerprint, collectWorkspaceSnapshot, parseStatusFiles, workspaceDelta, captureTurnBaseline, collectTurnPatch, resolveReviewScope, findUnexpectedChangedFiles } from "../src/git/inspector.js";
+import { collectGitEvidence, collectGitFingerprint, collectTurnChangedFiles, collectWorkspaceSnapshot, parseStatusFiles, captureTurnBaseline, collectTurnPatch, resolveReviewScope, findUnexpectedChangedFiles } from "../src/git/inspector.js";
 
 const exec = promisify(execFile);
 async function git(args: string[], cwd: string, input?: string): Promise<string> {
@@ -35,6 +35,7 @@ test("Git snapshots detect dirty-to-dirty content, deletions, modes, renames, an
   fs.writeFileSync(path.join(cwd, "untouched.ts"), "preexisting unrelated edit\n");
   fs.writeFileSync(path.join(cwd, "existing untracked"), "before\n");
   const before = await collectWorkspaceSnapshot(cwd);
+  assert.deepEqual(Object.keys(before.untracked), ["existing untracked"]);
   const fingerprint = await collectGitFingerprint(cwd);
   fs.writeFileSync(path.join(cwd, "dirty.ts"), "dirty after\n");
   assert.notEqual((await collectGitFingerprint(cwd))?.fingerprint, fingerprint?.fingerprint);
@@ -51,7 +52,7 @@ test("Git snapshots detect dirty-to-dirty content, deletions, modes, renames, an
   const after = await collectWorkspaceSnapshot(cwd);
   assert.equal(before.error, undefined);
   assert.equal(after.error, undefined);
-  assert.deepEqual(workspaceDelta(before, after), ["dirty.ts", "delete.ts", "mode.ts", "old -> name.ts", "new \"quoted\" name.ts", "existing untracked", "committed.ts", "nested/ space -> \"quote\" 中文\n.ts"].sort());
+  assert.deepEqual(await collectTurnChangedFiles(before, after), ["dirty.ts", "delete.ts", "mode.ts", "old -> name.ts", "new \"quoted\" name.ts", "existing untracked", "committed.ts", "nested/ space -> \"quote\" 中文\n.ts"].sort());
   const evidence = await collectGitEvidence(cwd);
   assert.ok(evidence.changed_files.includes("untouched.ts"));
   assert.ok(evidence.changed_files.includes("nested/ space -> \"quote\" 中文\n.ts"));
@@ -69,9 +70,9 @@ test("Unborn and non-Git workspaces are distinguished from Git command failures"
   assert.equal((await collectGitEvidence(cwd)).error, undefined);
   fs.writeFileSync(path.join(cwd, ".git", "index"), "corrupt index");
   const broken = await collectWorkspaceSnapshot(cwd);
-  assert.match(broken.error ?? "", /git (ls-files|status)/);
+  assert.match(broken.error ?? "", /git status/);
   assert.ok((await collectGitEvidence(cwd)).error);
-  assert.equal(workspaceDelta(broken, broken), undefined);
+  assert.equal(await collectTurnChangedFiles(broken, broken), undefined);
   assert.ok((await collectGitEvidence(path.join(cwd, "missing-directory"))).error);
 });
 

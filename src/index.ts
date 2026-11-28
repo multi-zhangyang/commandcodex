@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
 import { loadConfig } from "./config.js";
-import { runDiff, runDoctor, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
+import { runDiff, runDoctor, runGc, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
 import { createDriverRegistry } from "./drivers/registry.js";
 import { JobManager } from "./jobs/manager.js";
 import { runMcpStdioServer } from "./mcp/server.js";
@@ -20,6 +20,8 @@ Usage:
   commandcodex history [--conversation <id>] [--limit N] [--json]
                                 Show the paired conversation timeline
   commandcodex diff <job_id>     Print the immutable patch recorded for one turn
+  commandcodex gc [--keep N] [--days D] [--dry-run]
+                                Remove old run directories (protects running & bound jobs)
   commandcodex list [limit]      List recent worker turns
   commandcodex sessions          List 1:1 Antigravity conversation <-> worker session bindings
   commandcodex doctor            Inspect Node, Codex CLI, agy CLI, and RunStore health
@@ -81,6 +83,23 @@ async function main(): Promise<void> {
   if (cmd === "diff") {
     if (args.length !== 2 || args[1].startsWith("-")) throw new Error("Usage: commandcodex diff <job_id>");
     process.exitCode = runDiff(config, args[1]);
+    return;
+  }
+
+  if (cmd === "gc") {
+    const parsed = parseArgs({
+      args: args.slice(1),
+      options: { keep: { type: "string" }, days: { type: "string" }, "dry-run": { type: "boolean" } },
+    });
+    const keep = parsed.values.keep === undefined ? undefined : Number(parsed.values.keep);
+    const days = parsed.values.days === undefined ? undefined : Number(parsed.values.days);
+    if (keep !== undefined && (!Number.isSafeInteger(keep) || keep < 0)) {
+      throw new Error("gc requires a non-negative integer for --keep");
+    }
+    if (days !== undefined && (!Number.isFinite(days) || days < 0)) {
+      throw new Error("gc requires a non-negative number for --days");
+    }
+    process.exitCode = runGc(config, { keep, days, dryRun: parsed.values["dry-run"] });
     return;
   }
 

@@ -6,13 +6,12 @@ import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import {
   collectFullDiff,
   collectGitEvidence,
+  collectTurnChangedFiles,
   collectWorkspaceSnapshot,
-  captureTurnBaseline,
   collectTurnPatch,
   findUnexpectedChangedFiles,
   resolveReviewScope,
   fingerprintSnapshot,
-  workspaceDelta,
   type WorkspaceSnapshot,
   type GitFingerprint,
 } from "../git/inspector.js";
@@ -943,7 +942,7 @@ export class JobManager {
     try {
       try {
         active.before = await collectWorkspaceSnapshot(params.cwd);
-        active.meta.turn_baseline_ref = await captureTurnBaseline(params.cwd);
+        active.meta.turn_baseline_ref = active.before.baseline;
         if (params.reviewInput) {
           active.meta.review_scope = await resolveReviewScope(params.cwd, params.reviewInput.baseRef);
           params.prompt = buildReviewPrompt(params.reviewInput.mode ?? "adversarial", params.reviewInput.scopeHint,
@@ -1199,7 +1198,7 @@ export class JobManager {
       try {
         const after = await collectWorkspaceSnapshot(active.meta.cwd);
         gitEvidence = await collectGitEvidence(active.meta.cwd);
-        gitEvidence.turn_changed_files = active.before ? workspaceDelta(active.before, after) : undefined;
+        gitEvidence.turn_changed_files = active.before ? await collectTurnChangedFiles(active.before, after) : undefined;
         gitEvidence.turn_baseline_ref = active.meta.turn_baseline_ref;
         if (gitEvidence.turn_changed_files) {
           gitEvidence.unexpected_changed_files = findUnexpectedChangedFiles(gitEvidence.turn_changed_files, active.meta.allowed_paths);

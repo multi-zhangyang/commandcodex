@@ -111,6 +111,7 @@ commandcodex doctor                         # 检查 Node、Codex/其他驱动�
 commandcodex sessions                       # 查看所有 agy 对话 ⇄ codex session 绑定表及累计 Token/缓存命中率
 commandcodex history [--conversation <id>]  # 查看某条对话紧凑结对时间线与累计用量（支持 --json）
 commandcodex diff <job_id>                  # 打印某一轮已落盘的不可变 turn.patch 独立改动
+commandcodex gc [--keep 50] [--days 7]      # 清理旧运行日志目录（自动保留运行中与当前绑定关联的任务）
 commandcodex list                           # 查看最近任务轮次列表
 commandcodex watch [job_id] [--once]        # 持续分屏实时围观同一对话的多轮 HUD 与动态（--once 单轮退出）
 commandcodex takeover [job_id]              # 安全检查当前运行态并打印可复制的人工接管命令
