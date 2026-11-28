@@ -9,8 +9,8 @@ import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
 import { BindingStore } from "../store/binding-store.js";
-import { RunStore } from "../store/run-store.js";
-import type { AppConfig, JobMeta, ParsedEvent } from "../types.js";
+import { RunStore, aggregateConversationUsage, historyRow } from "../store/run-store.js";
+import type { AppConfig, ConversationUsageStats, JobMeta, ParsedEvent } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -74,6 +74,15 @@ function formatEventLine(ev: ParsedEvent, useColor: boolean, worker: string): st
   }
 }
 
+export function formatUsage(stats: ConversationUsageStats): string {
+  const rate = stats.cache_hit_rate === null ? "--" : `${(stats.cache_hit_rate * 100).toFixed(1)}%`;
+  return `tokens=${stats.total_input_tokens + stats.total_output_tokens} (in=${stats.total_input_tokens}, out=${stats.total_output_tokens}) cache=${rate}`;
+}
+
+export function formatWatchHud(meta: JobMeta, usage: ConversationUsageStats): string {
+  return `[hud] session=${meta.session_id ?? "-"} turn=${meta.turn_number} permission=${meta.permission_mode} effort=${meta.reasoning_effort ?? "default"} ${formatUsage(usage)}`;
+}
+
 function isTerminalStatus(status: JobMeta["status"]): boolean {
   return status !== "running";
 }
@@ -112,7 +121,7 @@ export async function runWatch(
     for (const older of initialRuns.slice(index + 1)) seen.add(older.job_id);
   }
   let nextInitial = initial;
-  let current: { meta: JobMeta; parser: JsonlStreamParser; decoder: StringDecoder; offset: number; activity: string } | undefined;
+  let current: { meta: JobMeta; parser: JsonlStreamParser; decoder: StringDecoder; offset: number; activity: string; hud: string } | undefined;
   let waiting = false;
 
   return new Promise<number>((resolve) => {
@@ -176,9 +185,7 @@ export async function runWatch(
         for (let transitions = 0; transitions < 100 && !stopped; transitions++) {
           if (!current) {
             const runs = store.queryRuns({ conversationId, limit: Infinity });
-            const next = nextInitial ?? (conversationId
-              ? runs.toReversed().find((meta) => !seen.has(meta.job_id))
-              : runs.toReversed().find((meta) => !seen.has(meta.job_id)));
+            const next = nextInitial ?? runs.toReversed().find((meta) => !seen.has(meta.job_id));
             nextInitial = undefined;
             if (!next || seen.has(next.job_id)) {
               if (!waiting) {
@@ -189,12 +196,15 @@ export async function runWatch(
             }
             conversationId ??= next.conversation_id;
             waiting = false;
-            current = { meta: next, parser: new JsonlStreamParser(), decoder: new StringDecoder("utf8"), offset: 0, activity: "" };
+            current = { meta: next, parser: new JsonlStreamParser(), decoder: new StringDecoder("utf8"), offset: 0, activity: "", hud: "" };
             console.log(color(ANSI.bold, `\nWatching job ${next.job_id} (${next.worker}/${next.kind}, turn ${next.turn_number}) in ${next.cwd}`, useColor));
-            console.log(color(ANSI.dim, `Conversation: ${conversationId ?? "legacy job"}; permission: ${next.permission_mode}; artifacts: ${store.runDir(next.job_id)}`, useColor));
+            console.log(color(ANSI.dim, `Conversation: ${conversationId ?? "legacy job"}; artifacts: ${store.runDir(next.job_id)}`, useColor));
           }
           drain();
           current.meta = store.getMeta(current.meta.job_id) ?? current.meta;
+          const totals = aggregateConversationUsage(store.queryRuns({ conversationId, limit: Infinity }));
+          const hud = formatWatchHud(current.meta, totals);
+          if (hud !== current.hud) { current.hud = hud; console.log(color(ANSI.cyan, hud, useColor)); }
           if (isTerminalStatus(current.meta.status)) {
             printEvents(current.parser.push(current.decoder.end()));
             printEvents(current.parser.flush());
@@ -228,10 +238,26 @@ export async function runWatch(
 export function runHistory(config: AppConfig, options: { conversationId?: string; limit?: number; offset?: number; json?: boolean } = {}): number {
   const store = new RunStore(config.runsDir, config.maxLogBytes);
   const conversationId = options.conversationId ?? store.listRuns(1)[0]?.conversation_id;
-  const jobs = store.queryRuns({ conversationId, limit: options.limit ?? 20, offset: options.offset ?? 0 });
-  if (options.json) console.log(JSON.stringify({ conversation_id: conversationId, jobs }, null, 2));
-  else if (!jobs.length) console.log("No turns recorded for this conversation.");
-  else for (const job of jobs) console.log(`${job.job_id}  ${job.created_at}  ${job.kind}  ${job.status}  turn:${job.turn_number}  session:${job.session_id ?? "-"}`);
+  const all = store.queryRuns({ conversationId, limit: Infinity });
+  const usage = aggregateConversationUsage(all);
+  const jobs = all.slice(options.offset ?? 0, (options.offset ?? 0) + (options.limit ?? 20))
+    .map((meta) => historyRow(meta, store.getSummary(meta.job_id)));
+  if (options.json) console.log(JSON.stringify({ conversation_id: conversationId, jobs, usage_totals: usage }, null, 2));
+  else {
+    console.log(formatUsage(usage));
+    if (!jobs.length) console.log("No turns recorded for this conversation.");
+    else for (const job of jobs) console.log(`${job.job_id}  ${job.created_at}  ${job.kind}  ${job.status}  turn:${job.turn_number}  session:${job.session_id ?? "-"}`);
+  }
+  return 0;
+}
+
+/** Print the immutable patch recorded when the job finished. */
+export function runDiff(config: AppConfig, jobId: string): number {
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
+  if (!store.getMeta(jobId)) { console.error(`Job "${jobId}" not found`); return 1; }
+  const file = store.artifactPath(jobId, "turn.patch");
+  if (!fs.existsSync(file)) { console.log(`No persisted turn diff for job ${jobId}.`); return 0; }
+  process.stdout.write(fs.readFileSync(file, "utf8"));
   return 0;
 }
 
@@ -320,9 +346,11 @@ export function runSessions(config: AppConfig): number {
     return 0;
   }
 
+  const store = new RunStore(config.runsDir, config.maxLogBytes);
   for (const b of bindings) {
+    const usage = aggregateConversationUsage(store.queryRuns({ conversationId: b.conversation_id, limit: Infinity }));
     console.log(
-      `conv:${b.conversation_id}  ${b.worker}  turns:${b.turn_count}  sess:${b.session_id}  ${b.cwd}`,
+      `conv:${b.conversation_id}  ${b.worker}  turns:${b.turn_count}  sess:${b.session_id}  ${formatUsage(usage)}  ${b.cwd}`,
     );
   }
   return 0;

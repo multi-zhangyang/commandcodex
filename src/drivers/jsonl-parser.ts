@@ -1,4 +1,5 @@
 import type { ParsedEvent, TokenUsage } from "../types.js";
+import { StringDecoder } from "node:string_decoder";
 
 export interface JsonlSnapshot {
   sessionId?: string;
@@ -9,6 +10,8 @@ export interface JsonlSnapshot {
   recentActivity: string[];
   rawTailLines: string[];
   errors: string[];
+  reasoningBlocks: string[];
+  turnFailed: boolean;
 }
 
 const MAX_COMMANDS = 30;
@@ -107,6 +110,24 @@ export class JsonlStreamParser {
   private readonly recentActivity: string[] = [];
   private readonly rawTailLines: string[] = [];
   private readonly errors: string[] = [];
+  private readonly reasoning: { id?: string; text: string }[] = [];
+  private turnFailed = false;
+
+  private captureReasoning(text: string, id?: string): void {
+    const maxBytes = 128 * 1024;
+    const bytes = Buffer.from(text, "utf8");
+    const bounded = bytes.length > maxBytes
+      ? new StringDecoder("utf8").write(bytes.subarray(0, maxBytes)) : text;
+    let index = id ? this.reasoning.findIndex((entry) => entry.id === id) : -1;
+    if (index < 0) index = this.reasoning.findIndex((entry) => entry.text === bounded);
+    if (index < 0 && !id && this.reasoning.at(-1) && bounded.startsWith(this.reasoning.at(-1)!.text)) {
+      index = this.reasoning.length - 1;
+    }
+    if (index >= 0) this.reasoning.splice(index, 1);
+    this.reasoning.push({ id, text: bounded });
+    let total = this.reasoning.reduce((sum, entry) => sum + Buffer.byteLength(entry.text), 0);
+    while (this.reasoning.length > 80 || total > maxBytes) total -= Buffer.byteLength(this.reasoning.shift()!.text);
+  }
 
   push(chunk: string): ParsedEvent[] {
     this.buffer += chunk;
@@ -184,6 +205,7 @@ export class JsonlStreamParser {
     }
 
     if (type === "turn.failed" || type === "error") {
+      if (type === "turn.failed") this.turnFailed = true;
       const errMsg =
         asString(asRecord(obj.error)?.message) ??
         asString(obj.message) ??
@@ -247,6 +269,7 @@ export class JsonlStreamParser {
       const text =
         asString(item.text) ?? extractTextFromContent(item.content);
       if (text) {
+        this.captureReasoning(text, asString(item.id));
         pushBounded(this.recentActivity, `thinking: ${text.slice(0, 120)}`, MAX_ACTIVITY);
       }
       return { kind: "reasoning", timestamp, text, status, raw: obj };
@@ -347,6 +370,8 @@ export class JsonlStreamParser {
       recentActivity: [...this.recentActivity],
       rawTailLines: [...this.rawTailLines],
       errors: [...this.errors],
+      reasoningBlocks: this.reasoning.map((entry) => entry.text),
+      turnFailed: this.turnFailed,
     };
   }
 }

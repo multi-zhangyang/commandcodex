@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
 import { loadConfig } from "./config.js";
-import { runDoctor, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
+import { runDiff, runDoctor, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
 import { createDriverRegistry } from "./drivers/registry.js";
 import { JobManager } from "./jobs/manager.js";
 import { runMcpStdioServer } from "./mcp/server.js";
@@ -19,6 +19,7 @@ Usage:
                                 Print a safe human handoff command
   commandcodex history [--conversation <id>] [--limit N] [--json]
                                 Show the paired conversation timeline
+  commandcodex diff <job_id>     Print the immutable patch recorded for one turn
   commandcodex list [limit]      List recent worker turns
   commandcodex sessions          List 1:1 Antigravity conversation <-> worker session bindings
   commandcodex doctor            Inspect Node, Codex CLI, agy CLI, and RunStore health
@@ -74,6 +75,12 @@ async function main(): Promise<void> {
       throw new Error("history requires --limit 1..200 and a nonnegative --offset");
     }
     process.exitCode = runHistory(config, { conversationId: parsed.values.conversation, limit, offset, json: parsed.values.json });
+    return;
+  }
+
+  if (cmd === "diff") {
+    if (args.length !== 2 || args[1].startsWith("-")) throw new Error("Usage: commandcodex diff <job_id>");
+    process.exitCode = runDiff(config, args[1]);
     return;
   }
 

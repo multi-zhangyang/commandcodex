@@ -15,17 +15,17 @@
 
 但如果你把每次调用都做成“一次性子代理”，就会出现两个很蠢的问题：**每次派活 Codex 都要开新 Session 从零重读整个仓库**；或者恢复昨天的旧 `agy` 对话时，**找不到昨天已经培养好默契的那条 Codex Session**。
 
-**`commandcodex` v0.4 采用「1 对 1 粘性结对搭档」模型**：
+**`commandcodex` v0.5 采用「1 对 1 粘性结对搭档」模型**：
 
 - **1:1 对话级持久绑定（`agy conversation_id ⇄ codex session_id`）**：
   - 新开一个 `agy` 对话 → 首次调用自动新建一条 Codex Session，并持久化写入 `~/.commandcodex/bindings.json`（支持跨进程文件锁、严格 1:1 唯一性校验与损坏备份保护）。
-  - 同一个 `agy` 对话里继续推进第 2、3、10、50 轮 → **全部自动 `codex exec resume` 续聊同一个搭档 Session**，完整保留上下文与 Prompt Cache。
+  - 同一个 `agy` 对话里继续推进第 2、3、10、50 轮 → **全部自动 `codex exec resume` 续聊同一个搭档 Session**，完整保留上下文与 Prompt Cache（实测持续对话缓存命中率可达 90%+）。
   - 下次通过 `agy -c` / `agy -r` 回到旧对话 → **`SessionStart` Hook** 启动时自动提示已恢复的 1:1 绑定与上一轮进度，继续直接沿用原 Codex Session。
-- **`PreToolUse` + `SessionStart` 双 Hook 自动绑定**：插件内置 [hooks.json](./plugin/hooks.json)，工具调用前自动注入真实 `conversationId`，恢复对话时自动显示结对恢复提示。
-- **本轮净改动采集（`turn_changed_files`）+ 工作区漂移同步**：基于 NUL 分隔的回合前后工作区内容快照精确识别本轮净修改（哪怕对已脏文件二次编辑也能捕获），并在两轮之间发生外部改动时自动附带 `[Workspace sync note]`。
-- **实时心跳与卡死感知 + 持续多轮分屏围观**：`worker_status` / `worker_wait` / `commandcodex watch` 实时追踪 `last_activity_at`、`current_activity` 与 `idle_seconds`；`watch` 默认持续跟踪同一对话的后续 Send 与 Review（`--once` 可单轮退出）。
-- **对话历史时间线 & 安全接管**：支持 `worker_session(action="history")`、`commandcodex history` 回看完整结对轨迹（含 Review 与旧 Session），以及 `commandcodex takeover` 打印安全的人工接管命令。
-- **极薄抗变动适配**：只依赖稳定的 `codex exec --json -` 与 `codex exec resume --json <session_id> -`，提供 `inherit` / `read-only` / `workspace-write` / `bypass` 权限预设，也支持 `~/.commandcodex/workers.json` 零代码扩展其他 CLI。
+- **首轮结构化交底（`context_packet`）+ 改动边界提醒（`allowed_paths`）**：对话中途首次接入 Codex 时可通过 `context_packet` 一次性交齐目标、已拍板约束与验证命令（续聊不重复注入）；传入 `allowed_paths` 可自动标出越界文件 `unexpected_changed_files`。
+- **分支基线评审 + 结构化裁决 + 推理钻取**：`worker_review` 支持 `base_ref`（解析 `merge-base` + 未提交改动）并输出校验后的 `review_result`（`APPROVE | REQUEST_CHANGES | INCOMPLETE` + `findings`）；支持按轮 `reasoning_effort`（`low | medium | high | xhigh`）与 `worker_inspect(section="reasoning")` 按需查看思考链。
+- **零副作用回合基线 + 不可变每轮 Patch（`turn_diff`）**：每轮前通过只读 `git stash create` / `HEAD` 记录基线 SHA（不污染 `git stash list`），结束后持久化本轮 `turn.patch`，可用 `worker_inspect(section="turn_diff")` 或 `commandcodex diff <job_id>` 回看历史某轮独立改动。
+- **MCP 实时进度推送 + HUD 多轮看板 + 累计缓存统计**：`worker_send` / `worker_review` / `worker_wait` 支持 MCP `notifications/progress` 节流推送；`commandcodex watch`、`history` 与 `sessions` 实时显示累计 Token 与加权缓存命中率；`history` 默认返回紧凑时间线保护主脑上下文。
+- **`PreToolUse` + `SessionStart` 双 Hook 自动绑定 + 极薄抗变动适配**：支持 `inherit` / `read-only` / `workspace-write` / `bypass` 权限预设，兼容 `agy` CLI 与 Antigravity 2.0 IDE，并支持 `~/.commandcodex/workers.json` 零代码扩展其他 CLI。
 
 ---
 
@@ -108,12 +108,15 @@ npm run install:agy
 
 ```bash
 commandcodex doctor                         # 检查 Node、Codex/其他驱动、agy、bindings 与运行日志目录
-commandcodex sessions                       # 查看所有 agy 对话 ⇄ codex session 的 1:1 绑定表
-commandcodex history [--conversation <id>]  # 查看某条对话完整结对时间线（含 send/review/历史会话）
+commandcodex sessions                       # 查看所有 agy 对话 ⇄ codex session 绑定表及累计 Token/缓存命中率
+commandcodex history [--conversation <id>]  # 查看某条对话紧凑结对时间线与累计用量（支持 --json）
+commandcodex diff <job_id>                  # 打印某一轮已落盘的不可变 turn.patch 独立改动
 commandcodex list                           # 查看最近任务轮次列表
-commandcodex watch [job_id] [--once]        # 持续分屏实时围观同一对话的多轮动态（--once 单轮退出）
+commandcodex watch [job_id] [--once]        # 持续分屏实时围观同一对话的多轮 HUD 与动态（--once 单轮退出）
 commandcodex takeover [job_id]              # 安全检查当前运行态并打印可复制的人工接管命令
 ```
+
+> **Antigravity 2.0 IDE & `agy` CLI 双端支持**：`node scripts/install-agy.mjs` 会通过 `agy plugin install` 安装标准化插件目录（含 `plugin.json`、`hooks.json`、`mcp_config.json`、`rules/AGENTS.md`、`skills/cli-supervisor`），在 `agy` CLI 与 Antigravity IDE 中均可共享这套 1:1 结对能力。
 
 ---
 
@@ -121,13 +124,13 @@ commandcodex takeover [job_id]              # 安全检查当前运行态并打�
 
 | 工具名 | 核心能力 |
 | :--- | :--- |
-| **`worker_send`** | **主力单一入口**：首次对话自动新建并绑定 Codex Session，后续所有轮次（含 `agy -c`/`agy -r` 恢复）自动 `resume` 同一个搭档 Session；支持 `new_session: true` 手动重置，返回 `turn_changed_files` 与实时活动心跳 |
-| **`worker_review`** | 只读评审（默认 `adversarial`）：默认复用当前搭档 Session（省 token、免重读仓库），传 `fresh_session: true` 可开冷会话盲审；支持 `timeout_seconds` |
-| **`worker_session`** | 管理 1:1 绑定与时间线：`get` 查看当前绑定、`reset` 解绑重开、`bind` 手动认领已有 `session_id`（严格 1:1 唯一性）、`list` 列出所有绑定、`history` 分页查询完整对话时间线 |
-| **`worker_wait`** | 等待后台运行中的轮次完成（省略 `job_id` 时自动追踪当前对话最新 `latest_job_id`，含 Review） |
+| **`worker_send`** | **主力单一入口**：首次对话自动新建并绑定 Codex Session，后续所有轮次（含 `agy -c`/`agy -r`）自动 `resume` 同一个搭档 Session；支持首轮 `context_packet`、`allowed_paths`、`reasoning_effort`、MCP 实时进度推送与 `new_session: true` 手动重置 |
+| **`worker_review`** | 只读评审（默认 `adversarial`）：支持 `base_ref` 分支基线与结构化裁决 `review_result`（`APPROVE \| REQUEST_CHANGES \| INCOMPLETE` + `findings`）、`reasoning_effort`；默认复用当前搭档 Session，传 `fresh_session: true` 可开冷会话盲审 |
+| **`worker_session`** | 管理 1:1 绑定与时间线：`get` 查看当前绑定与累计用量、`reset` 解绑重开、`bind` 手动认领已有 `session_id`（严格 1:1 唯一性）、`list` 列出所有绑定、`history` 默认紧凑分页查询完整时间线（`verbose: true` 可展开） |
+| **`worker_wait`** | 等待后台运行中的轮次完成（省略 `job_id` 时自动追踪当前对话最新 `latest_job_id`，含 Review），等待期间支持 MCP `notifications/progress` 推送 |
 | **`worker_status`** | 查看单任务实时活动心跳（`last_activity_at`、`idle_seconds`、`current_activity`）或当前对话绑定状态 + 作用域内最近任务 |
 | **`worker_cancel`** | 终止运行中的后台进程组（严格按当前 `conversation_id` 作用域取消，绝不误杀其他对话） |
-| **`worker_inspect`** | 按需钻取 `summary` / `last_message` / `events` / `stderr` / `prompt` / `diff`（`events`/`stderr` 按字节窗口直接读尾部） |
+| **`worker_inspect`** | 按需钻取 `summary` / `last_message` / `reasoning` / `turn_diff`（当轮独立 Patch）/ `events` / `stderr` / `prompt` / `diff`（实时工作区） |
 
 ---
 

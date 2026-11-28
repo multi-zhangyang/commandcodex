@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { InspectSection, JobBrief, JobMeta } from "../types.js";
+import type { ConversationUsageStats, HistoryRow, InspectSection, JobBrief, JobMeta } from "../types.js";
 import { withFileLock } from "./file-lock.js";
 
 export interface RunQuery {
@@ -11,6 +11,54 @@ export interface RunQuery {
   sessionId?: string;
   limit?: number;
   offset?: number;
+}
+
+export function aggregateConversationUsage(metas: JobMeta[]): ConversationUsageStats {
+  const unique = new Map<string, JobMeta>();
+  for (const meta of metas) {
+    const previous = unique.get(meta.job_id);
+    if (!previous || meta.updated_at >= previous.updated_at) unique.set(meta.job_id, meta);
+  }
+  const total: ConversationUsageStats = { total_input_tokens: 0, total_cached_input_tokens: 0,
+    total_output_tokens: 0, cache_hit_rate: null, jobs_with_usage: 0, jobs_missing_usage: 0, by_session: {} };
+  const groups = new Map<string, ConversationUsageStats["by_session"][string]>();
+  const valid = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const add = (a: number, b: number) => Math.min(Number.MAX_SAFE_INTEGER, a + b);
+  for (const meta of unique.values()) {
+    const id = meta.session_id ?? "(unknown)";
+    const group = groups.get(id) ?? { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cache_hit_rate: null, jobs: 0 };
+    group.jobs++;
+    groups.set(id, group);
+    const usage = meta.usage;
+    if (!usage || ![usage.input_tokens, usage.cached_input_tokens, usage.output_tokens].some(valid)) {
+      total.jobs_missing_usage++;
+      continue;
+    }
+    total.jobs_with_usage++;
+    const input = valid(usage.input_tokens) ? usage.input_tokens : 0;
+    const cached = valid(usage.cached_input_tokens) ? usage.cached_input_tokens : 0;
+    const output = valid(usage.output_tokens) ? usage.output_tokens : 0;
+    total.total_input_tokens = add(total.total_input_tokens, input);
+    total.total_cached_input_tokens = add(total.total_cached_input_tokens, cached);
+    total.total_output_tokens = add(total.total_output_tokens, output);
+    group.input_tokens = add(group.input_tokens, input);
+    group.cached_input_tokens = add(group.cached_input_tokens, cached);
+    group.output_tokens = add(group.output_tokens, output);
+    group.cache_hit_rate = group.input_tokens > 0 ? group.cached_input_tokens / group.input_tokens : null;
+    groups.set(id, group);
+  }
+  total.cache_hit_rate = total.total_input_tokens > 0 ? total.total_cached_input_tokens / total.total_input_tokens : null;
+  total.by_session = Object.fromEntries(groups);
+  return total;
+}
+
+export function historyRow(meta: JobMeta, brief?: JobBrief): HistoryRow {
+  return { job_id: meta.job_id, worker: meta.worker, kind: meta.kind, status: meta.status,
+    conversation_id: meta.conversation_id, session_id: meta.session_id, turn_number: meta.turn_number,
+    timeline_sequence: meta.timeline_sequence, created_at: meta.created_at, duration_ms: meta.duration_ms,
+    permission_mode: meta.permission_mode, reasoning_effort: meta.reasoning_effort, usage: meta.usage,
+    review_verdict: meta.review_result?.verdict, has_turn_diff: meta.has_turn_diff, has_reasoning: meta.has_reasoning,
+    last_message_preview: brief?.last_message?.replace(/\s+/g, " ").slice(0, 240) || undefined };
 }
 
 const DEFAULT_INSPECT_MAX_CHARS = 12_000;
@@ -111,6 +159,8 @@ export class RunStore {
       | "events.jsonl"
       | "stderr.log"
       | "last-message.md"
+      | "reasoning.md"
+      | "turn.patch"
       | "summary.json",
   ): string {
     return path.join(this.runDir(jobId), file);
@@ -219,6 +269,14 @@ export class RunStore {
     writeFileAtomic(this.artifactPath(jobId, "last-message.md"), content);
   }
 
+  writeReasoning(jobId: string, content: string): void {
+    writeFileAtomic(this.artifactPath(jobId, "reasoning.md"), content);
+  }
+
+  writeTurnPatch(jobId: string, content: string): void {
+    writeFileAtomic(this.artifactPath(jobId, "turn.patch"), content);
+  }
+
   writeSummary(jobId: string, summary: JobBrief): void {
     writeFileAtomic(
       this.artifactPath(jobId, "summary.json"),
@@ -295,6 +353,8 @@ export class RunStore {
       events: this.artifactPath(jobId, "events.jsonl"),
       stderr: this.artifactPath(jobId, "stderr.log"),
       prompt: this.artifactPath(jobId, "prompt.md"),
+      reasoning: this.artifactPath(jobId, "reasoning.md"),
+      turn_diff: this.artifactPath(jobId, "turn.patch"),
     };
 
     const filePath = fileMap[section];

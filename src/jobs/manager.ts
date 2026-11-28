@@ -7,6 +7,10 @@ import {
   collectFullDiff,
   collectGitEvidence,
   collectWorkspaceSnapshot,
+  captureTurnBaseline,
+  collectTurnPatch,
+  findUnexpectedChangedFiles,
+  resolveReviewScope,
   fingerprintSnapshot,
   workspaceDelta,
   type WorkspaceSnapshot,
@@ -16,9 +20,15 @@ import { activityFields } from "./activity.js";
 import { acquireFileLock, isProcessAlive, type FileLock } from "../store/file-lock.js";
 import { killProcessGroup } from "../drivers/process-group.js";
 import { BindingStore } from "../store/binding-store.js";
-import { RunStore, truncateHead } from "../store/run-store.js";
+import { RunStore, aggregateConversationUsage, historyRow, truncateHead } from "../store/run-store.js";
+import { formatContextPacket, parseReviewResult } from "./review.js";
+import { shellQuote } from "../drivers/shell-quote.js";
+export { formatContextPacket, parseReviewResult } from "./review.js";
 import type {
   AppConfig,
+  ContextPacket,
+  ReasoningEffort,
+  ReviewScope,
   BindingOrigin,
   ParsedEvent,
   DriverExitResult,
@@ -36,6 +46,7 @@ import type {
 
 const MAX_BRIEF_MESSAGE_CHARS = 6000;
 const MAX_BRIEF_DIFF_STAT_CHARS = 3000;
+export type ProgressListener = (brief: JobBrief) => void | Promise<void>;
 
 interface ActiveJob {
   meta: JobMeta;
@@ -54,9 +65,17 @@ interface ActiveJob {
   persistBinding: boolean;
   resumedSession: boolean;
   existingCreatedAt?: string;
+  structuredReview: boolean;
+  progressListeners: Set<ProgressListener>;
+  progressTimer?: NodeJS.Timeout;
+  lastProgressAt: number;
 }
 
 export interface SendInput {
+  contextPacket?: ContextPacket;
+  reasoningEffort?: ReasoningEffort;
+  allowedPaths?: string[];
+  onProgress?: ProgressListener;
   message: string;
   cwd: string;
   conversationId?: string;
@@ -70,6 +89,10 @@ export interface SendInput {
 }
 
 export interface ReviewInput {
+  baseRef?: string;
+  reasoningEffort?: ReasoningEffort;
+  structured?: boolean;
+  onProgress?: ProgressListener;
   cwd: string;
   conversationId?: string;
   mode?: ReviewMode;
@@ -87,6 +110,7 @@ export interface SessionActionInput {
   action: "get" | "reset" | "bind" | "list" | "history";
   limit?: number;
   offset?: number;
+  verbose?: boolean;
   conversationId?: string;
   sessionId?: string;
   cwd?: string;
@@ -131,10 +155,20 @@ function buildReviewPrompt(
   mode: ReviewMode,
   scopeHint?: string,
   focus?: string,
+  reviewScope?: ReviewScope,
+  structured = true,
 ): string {
   const scope =
     scopeHint?.trim() ||
-    "current uncommitted working tree changes and recent local diff";
+    (reviewScope?.base_ref ? "branch changes from the resolved merge base through HEAD, plus current uncommitted changes"
+      : "current uncommitted working tree changes and recent local diff");
+  const evidence = reviewScope ? `Resolved review scope (use these pinned commits):\n${JSON.stringify(reviewScope, null, 2)}` : "";
+  const output = structured ? [
+    "End your response with a fenced ```json block containing exactly { verdict, summary, findings }.",
+    "verdict must be APPROVE, REQUEST_CHANGES, or INCOMPLETE. findings must be an array.",
+    "Each finding: { severity: critical|high|medium|low|info, file?: string, line?: positive integer, issue: string, suggestion?: string }.",
+    "Use INCOMPLETE if you cannot finish the requested review; findings may be empty. Put no text after the JSON block.",
+  ].join("\n") : "";
   const focusLine = focus?.trim()
     ? `\nSpecific review focus:\n${focus.trim()}\n`
     : "";
@@ -144,10 +178,12 @@ function buildReviewPrompt(
       "You are performing a READ-ONLY code review. Do NOT modify any files.",
       `Review scope: ${scope}.`,
       focusLine,
+      evidence,
       "Inspect the relevant code and git diff, then report:",
       "1. Concrete bugs, regressions, or missing error handling (with file:line).",
       "2. Missing tests or verification gaps.",
       "3. Clear verdict: APPROVE or REQUEST_CHANGES.",
+      output,
     ]
       .filter(Boolean)
       .join("\n");
@@ -157,6 +193,7 @@ function buildReviewPrompt(
     "You are performing a SKEPTICAL ADVERSARIAL CODE REVIEW (read-only). Do NOT modify any files.",
     `Review scope: ${scope}.`,
     focusLine,
+    evidence,
     "Assume subtle bugs exist. Actively hunt for:",
     "- Architecture flaws, leaky abstractions, and violated invariants",
     "- Race conditions, async/cleanup leaks, process/file locking bugs",
@@ -165,6 +202,7 @@ function buildReviewPrompt(
     "",
     "Only cite issues you directly observed in files or diff, with exact file paths and line numbers.",
     "Conclude with severity-ranked findings and verdict: APPROVE or REQUEST_CHANGES.",
+    output,
   ]
     .filter(Boolean)
     .join("\n");
@@ -214,6 +252,10 @@ export class JobManager {
       cwd,
       conversationId,
       prompt: input.message,
+      contextPacket: input.contextPacket,
+      reasoningEffort: input.reasoningEffort,
+      allowedPaths: input.allowedPaths,
+      onProgress: input.onProgress,
       worker: driver.name,
       model: input.model ?? this.config.defaultModel,
       permissionMode,
@@ -252,6 +294,9 @@ export class JobManager {
       cwd,
       conversationId,
       prompt,
+      reviewInput: input,
+      reasoningEffort: input.reasoningEffort,
+      onProgress: input.onProgress,
       worker: driver.name,
       model: input.model ?? this.config.defaultModel,
       permissionMode: "read-only",
@@ -272,7 +317,11 @@ export class JobManager {
       const offset = Math.max(0, input.offset ?? 0);
       const limit = Math.min(200, Math.max(1, input.limit ?? 20));
       return { conversation_id: conversationId, total: all.length, offset, limit,
-        jobs: all.slice(offset, offset + limit).map((meta) => this.briefForMeta(meta)) };
+        usage_totals: aggregateConversationUsage(all),
+        jobs: all.slice(offset, offset + limit).map((meta) => {
+          const brief = this.briefForMeta(meta);
+          return input.verbose ? brief : historyRow(meta, brief);
+        }) };
     }
     if (input.action === "list") {
       return { bindings: this.bindingStore.list() };
@@ -293,6 +342,7 @@ export class JobManager {
         conversation_id: conversationId,
         bound: Boolean(binding),
         binding: binding ?? null,
+        usage_totals: aggregateConversationUsage(this.store.queryRuns({ conversationId, limit: Infinity })),
         active_job_id: activeJobId ?? null,
         binding_origin: conversationId.startsWith("cwd:") ? "cwd" : "conversation",
         permission_mode: activeJobId ? this.store.getMeta(activeJobId)?.permission_mode : binding?.last_permission_mode,
@@ -360,6 +410,7 @@ export class JobManager {
     jobId?: string,
     waitSeconds?: number,
     conversationId?: string,
+    onProgress?: ProgressListener,
   ): Promise<JobBrief> {
     this.reconcileOrphans();
     const resolvedJobId = this.resolveJobIdForControl(jobId, conversationId);
@@ -367,7 +418,12 @@ export class JobManager {
     if (!active) {
       if (this.orphanJobs.has(resolvedJobId)) {
         const deadline = Date.now() + this.clampWaitSeconds(waitSeconds ?? 45) * 1000;
+        let lastProgress = -Infinity;
         while (Date.now() < deadline && this.orphanJobs.has(resolvedJobId)) {
+          if (onProgress && Date.now() - lastProgress >= 1500) {
+            this.deliverProgress(onProgress, this.briefForMeta(this.store.getMeta(resolvedJobId)!));
+            lastProgress = Date.now();
+          }
           await new Promise((resolve) => setTimeout(resolve, Math.min(200, deadline - Date.now())));
           this.reconcileOrphans();
         }
@@ -381,7 +437,9 @@ export class JobManager {
     const boundedWait = this.clampWaitSeconds(
       waitSeconds ?? Math.min(45, this.config.maxWaitSeconds),
     );
-    return this.waitForCompletionOrDefer(active, boundedWait);
+    const unsubscribe = this.subscribeProgress(active, onProgress);
+    try { return await this.waitForCompletionOrDefer(active, boundedWait); }
+    finally { unsubscribe(); }
   }
 
   status(
@@ -595,6 +653,34 @@ export class JobManager {
     }));
   }
 
+  private deliverProgress(listener: ProgressListener, brief: JobBrief): void {
+    try { void Promise.resolve(listener(brief)).catch(() => {}); }
+    catch { /* Observers cannot affect a worker turn. */ }
+  }
+
+  private notifyProgress(active: ActiveJob): void {
+    if (!active.progressListeners.size || Date.now() - active.lastProgressAt < 1500) return;
+    active.lastProgressAt = Date.now();
+    const brief = this.buildRunningBrief(active);
+    for (const listener of active.progressListeners) this.deliverProgress(listener, brief);
+  }
+
+  private subscribeProgress(active: ActiveJob, listener?: ProgressListener): () => void {
+    if (!listener) return () => {};
+    active.progressListeners.add(listener);
+    this.deliverProgress(listener, this.buildRunningBrief(active));
+    active.lastProgressAt = Date.now();
+    active.progressTimer ??= setInterval(() => this.notifyProgress(active), 1500);
+    active.progressTimer.unref();
+    return () => {
+      active.progressListeners.delete(listener);
+      if (!active.progressListeners.size) {
+        clearInterval(active.progressTimer);
+        active.progressTimer = undefined;
+      }
+    };
+  }
+
   private recordActivity(active: ActiveJob, event?: ParsedEvent): void {
     if (active.settled) return;
     const now = Date.now();
@@ -611,6 +697,7 @@ export class JobManager {
         case "error": case "turn_failed": active.meta.current_activity = "worker reported an error"; break;
       }
     }
+    this.notifyProgress(active);
     const persist = () => {
       active.activityTimer = undefined;
       if (active.settled) return;
@@ -742,6 +829,11 @@ export class JobManager {
     cwd: string;
     conversationId: string;
     prompt: string;
+    contextPacket?: ContextPacket;
+    reviewInput?: ReviewInput;
+    reasoningEffort?: ReasoningEffort;
+    allowedPaths?: string[];
+    onProgress?: ProgressListener;
     worker: string;
     model?: string;
     permissionMode: PermissionMode;
@@ -781,6 +873,8 @@ export class JobManager {
       cwd: params.cwd,
       status: "running",
       permission_mode: params.permissionMode,
+      reasoning_effort: params.reasoningEffort,
+      allowed_paths: params.allowedPaths ? [...params.allowedPaths] : undefined,
       binding_origin: params.bindingOrigin,
       owner_pid: process.pid,
       last_activity_at: now,
@@ -839,154 +933,170 @@ export class JobManager {
       persistBinding: params.persistBinding,
       resumedSession: resume,
       existingCreatedAt: resume ? existingBinding?.created_at : undefined,
+      structuredReview: params.reviewInput?.structured !== false,
+      progressListeners: new Set(),
+      lastProgressAt: -Infinity,
     };
     this.activeJobs.set(jobId, active);
 
+    const unsubscribe = this.subscribeProgress(active, params.onProgress);
     try {
-      active.before = await collectWorkspaceSnapshot(params.cwd);
-      if (resume && existingBinding && !active.before.error) {
-        const note = buildDriftSyncNote(existingBinding, params.cwd, fingerprintSnapshot(active.before));
-        if (note) {
-          params.prompt = note + params.prompt;
-          fs.writeFileSync(this.store.artifactPath(jobId, "prompt.md"), params.prompt, "utf8");
-        }
-      }
-      if (active.meta.status !== "running" || this.closing) {
-        if (this.closing) active.meta.status = "cancelled";
-        await this.finalizeJob(active, { exitCode: null, signal: null });
-        return active.completionPromise;
-      }
-      if (params.kind === "review") this.updateLatestJob(active);
-      const handle = driver.start(
-        {
-          jobId,
-          kind: params.kind,
-          resume: resume,
-          cwd: params.cwd,
-          prompt: params.prompt,
-          sessionId: sessionId,
-          model: params.model,
-          permissionMode: params.permissionMode,
-          extraArgs: params.extraArgs,
-        },
-        {
-          onActivity: () => this.recordActivity(active),
-          onSpawned: (pid) => {
-            active.meta.pid = pid;
-            active.meta.pgid = pid;
-            for (const lock of active.locks) {
-              try { lock.setWorkerPid(pid); }
-              catch (err) { console.error("[commandcodex] worker ownership persistence failed:", err); }
-            }
-            this.recordActivity(active, { kind: "turn_started", timestamp: new Date().toISOString() });
-            active.meta.updated_at = new Date().toISOString();
-            try {
-              this.store.writeMeta(active.meta);
-            } catch (err) {
-              console.error(
-                `[commandcodex] writeMeta error for ${jobId}:`,
-                err instanceof Error ? err.message : String(err),
-              );
-            }
-          },
-          onStdoutLine: (line) => {
-            this.recordActivity(active);
-            try {
-              const appendResult = this.store.appendEventLine(jobId, line);
-              if (appendResult.truncated && !active.meta.logs_truncated) {
-                active.meta.logs_truncated = true;
-                active.meta.updated_at = new Date().toISOString();
-                this.store.writeMeta(active.meta);
-              }
-            } catch (err) {
-              console.error(
-                `[commandcodex] appendEventLine error for ${jobId}:`,
-                err instanceof Error ? err.message : String(err),
-              );
-            }
-            try {
-              const events = parser.push(`${line}\n`);
-              let metaChanged = false;
-              let sessionCaptured = false;
-              for (const ev of events) {
-                this.recordActivity(active, ev);
-                if (ev.sessionId && active.meta.session_id !== ev.sessionId) {
-                  active.meta.session_id = ev.sessionId;
-                  metaChanged = true;
-                  sessionCaptured = true;
-                }
-                if (ev.usage) {
-                  active.meta.usage = ev.usage;
-                  metaChanged = true;
-                }
-              }
-              if (metaChanged) {
-                active.meta.updated_at = new Date().toISOString();
-                this.store.writeMeta(active.meta);
-              }
-              if (sessionCaptured) {
-                this.persistBindingRecord(active);
-              }
-            } catch (err) {
-              console.error(
-                `[commandcodex] stdout parse/meta error for ${jobId}:`,
-                err instanceof Error ? err.message : String(err),
-              );
-            }
-          },
-          onStderrChunk: (chunk) => {
-            this.recordActivity(active);
-            try {
-              const appendResult = this.store.appendStderr(jobId, chunk);
-              if (appendResult.truncated && !active.meta.logs_truncated) {
-                active.meta.logs_truncated = true;
-                active.meta.updated_at = new Date().toISOString();
-                this.store.writeMeta(active.meta);
-              }
-            } catch (err) {
-              console.error(
-                `[commandcodex] appendStderr error for ${jobId}:`,
-                err instanceof Error ? err.message : String(err),
-              );
-            }
-          },
-          onExit: (result) => {
-            void this.finalizeJob(active, result);
-          },
-        },
-      );
-      active.handle = handle;
-    } catch (err) {
-      active.settled = true;
-      clearTimeout(timeoutTimer);
-      clearTimeout(active.activityTimer);
-      for (const lock of locks) lock.release();
-      this.activeJobs.delete(jobId);
-      if (this.activeByCwd.get(params.cwd) === jobId) {
-        this.activeByCwd.delete(params.cwd);
-      }
-      if (this.activeByConversation.get(params.conversationId) === jobId) {
-        this.activeByConversation.delete(params.conversationId);
-      }
-      const message = err instanceof Error ? err.message : String(err);
-      active.meta.status = "failed";
-      active.meta.finished_at = new Date().toISOString();
-      active.meta.updated_at = active.meta.finished_at;
-      active.meta.duration_ms = Date.now() - active.startedAtMs;
-      active.meta.error = message;
       try {
+        active.before = await collectWorkspaceSnapshot(params.cwd);
+        active.meta.turn_baseline_ref = await captureTurnBaseline(params.cwd);
+        if (params.reviewInput) {
+          active.meta.review_scope = await resolveReviewScope(params.cwd, params.reviewInput.baseRef);
+          params.prompt = buildReviewPrompt(params.reviewInput.mode ?? "adversarial", params.reviewInput.scopeHint,
+            params.reviewInput.focus, active.meta.review_scope, params.reviewInput.structured !== false);
+        }
+        if (!resume && params.contextPacket) params.prompt = `${formatContextPacket(params.contextPacket)}\n\n${params.prompt}`;
         this.store.writeMeta(active.meta);
-      } catch {
-        // Best effort rollback metadata write.
+        fs.writeFileSync(this.store.artifactPath(jobId, "prompt.md"), params.prompt, "utf8");
+        if (resume && existingBinding && !active.before.error) {
+          const note = buildDriftSyncNote(existingBinding, params.cwd, fingerprintSnapshot(active.before));
+          if (note) {
+            params.prompt = note + params.prompt;
+            fs.writeFileSync(this.store.artifactPath(jobId, "prompt.md"), params.prompt, "utf8");
+          }
+        }
+        if (active.meta.status !== "running" || this.closing) {
+          if (this.closing) active.meta.status = "cancelled";
+          await this.finalizeJob(active, { exitCode: null, signal: null });
+          return active.completionPromise;
+        }
+        if (params.kind === "review") this.updateLatestJob(active);
+        const handle = driver.start(
+          {
+            jobId,
+            kind: params.kind,
+            resume: resume,
+            cwd: params.cwd,
+            prompt: params.prompt,
+            sessionId: sessionId,
+            model: params.model,
+            reasoningEffort: params.reasoningEffort,
+            permissionMode: params.permissionMode,
+            extraArgs: params.extraArgs,
+          },
+          {
+            onActivity: () => this.recordActivity(active),
+            onSpawned: (pid) => {
+              active.meta.pid = pid;
+              active.meta.pgid = pid;
+              for (const lock of active.locks) {
+                try { lock.setWorkerPid(pid); }
+                catch (err) { console.error("[commandcodex] worker ownership persistence failed:", err); }
+              }
+              this.recordActivity(active, { kind: "turn_started", timestamp: new Date().toISOString() });
+              active.meta.updated_at = new Date().toISOString();
+              try {
+                this.store.writeMeta(active.meta);
+              } catch (err) {
+                console.error(
+                  `[commandcodex] writeMeta error for ${jobId}:`,
+                  err instanceof Error ? err.message : String(err),
+                );
+              }
+            },
+            onStdoutLine: (line) => {
+              this.recordActivity(active);
+              try {
+                const appendResult = this.store.appendEventLine(jobId, line);
+                if (appendResult.truncated && !active.meta.logs_truncated) {
+                  active.meta.logs_truncated = true;
+                  active.meta.updated_at = new Date().toISOString();
+                  this.store.writeMeta(active.meta);
+                }
+              } catch (err) {
+                console.error(
+                  `[commandcodex] appendEventLine error for ${jobId}:`,
+                  err instanceof Error ? err.message : String(err),
+                );
+              }
+              try {
+                const events = parser.push(`${line}\n`);
+                let metaChanged = false;
+                let sessionCaptured = false;
+                for (const ev of events) {
+                  this.recordActivity(active, ev);
+                  if (ev.sessionId && active.meta.session_id !== ev.sessionId) {
+                    active.meta.session_id = ev.sessionId;
+                    metaChanged = true;
+                    sessionCaptured = true;
+                  }
+                  if (ev.usage) {
+                    active.meta.usage = ev.usage;
+                    metaChanged = true;
+                  }
+                }
+                if (metaChanged) {
+                  active.meta.updated_at = new Date().toISOString();
+                  this.store.writeMeta(active.meta);
+                }
+                if (sessionCaptured) {
+                  this.persistBindingRecord(active);
+                }
+              } catch (err) {
+                console.error(
+                  `[commandcodex] stdout parse/meta error for ${jobId}:`,
+                  err instanceof Error ? err.message : String(err),
+                );
+              }
+            },
+            onStderrChunk: (chunk) => {
+              this.recordActivity(active);
+              try {
+                const appendResult = this.store.appendStderr(jobId, chunk);
+                if (appendResult.truncated && !active.meta.logs_truncated) {
+                  active.meta.logs_truncated = true;
+                  active.meta.updated_at = new Date().toISOString();
+                  this.store.writeMeta(active.meta);
+                }
+              } catch (err) {
+                console.error(
+                  `[commandcodex] appendStderr error for ${jobId}:`,
+                  err instanceof Error ? err.message : String(err),
+                );
+              }
+            },
+            onExit: (result) => {
+              void this.finalizeJob(active, result);
+            },
+          },
+        );
+        active.handle = handle;
+      } catch (err) {
+        active.settled = true;
+        clearTimeout(timeoutTimer);
+        clearTimeout(active.activityTimer);
+        for (const lock of locks) lock.release();
+        this.activeJobs.delete(jobId);
+        if (this.activeByCwd.get(params.cwd) === jobId) {
+          this.activeByCwd.delete(params.cwd);
+        }
+        if (this.activeByConversation.get(params.conversationId) === jobId) {
+          this.activeByConversation.delete(params.conversationId);
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        active.meta.status = "failed";
+        active.meta.finished_at = new Date().toISOString();
+        active.meta.updated_at = active.meta.finished_at;
+        active.meta.duration_ms = Date.now() - active.startedAtMs;
+        active.meta.error = message;
+        try {
+          this.store.writeMeta(active.meta);
+        } catch {
+          // Best effort rollback metadata write.
+        }
+        active.resolveCompletion(this.briefFromStoredMeta(active.meta));
+        throw err;
       }
-      active.resolveCompletion(this.briefFromStoredMeta(active.meta));
-      throw err;
-    }
 
-    const waitSeconds = this.clampWaitSeconds(
-      params.waitSeconds ?? this.config.defaultWaitSeconds,
-    );
-    return this.waitForCompletionOrDefer(active, waitSeconds);
+      const waitSeconds = this.clampWaitSeconds(
+        params.waitSeconds ?? this.config.defaultWaitSeconds,
+      );
+      return await this.waitForCompletionOrDefer(active, waitSeconds);
+    } finally { unsubscribe(); }
   }
 
   private async waitForCompletionOrDefer(
@@ -1040,7 +1150,7 @@ export class JobManager {
       let status: JobStatus = active.meta.status;
       if (status === "running") {
         status =
-          exitResult.error || exitResult.exitCode !== 0 ? "failed" : "completed";
+          exitResult.error || exitResult.exitCode !== 0 || snap.turnFailed ? "failed" : "completed";
       }
 
       active.meta.status = status;
@@ -1064,6 +1174,17 @@ export class JobManager {
         (snap.rawTailLines.length > 0 ? snap.rawTailLines.join("\n") : "");
 
       const artifactErrors: string[] = [];
+      if (active.meta.kind === "review" && active.structuredReview) {
+        active.meta.review_result = parseReviewResult(fullMessage);
+        if (status !== "completed") active.meta.review_result = { ...active.meta.review_result,
+          verdict: "INCOMPLETE", parse_error: active.meta.review_result.parse_error ?? `Worker turn ${status}` };
+      }
+      if (snap.reasoningBlocks.length) {
+        try {
+          this.store.writeReasoning(active.meta.job_id, snap.reasoningBlocks.join("\n\n---\n\n"));
+          active.meta.has_reasoning = true;
+        } catch (err) { artifactErrors.push(`writeReasoning failed: ${err instanceof Error ? err.message : String(err)}`); }
+      }
       if (fullMessage) {
         try {
           this.store.writeLastMessage(active.meta.job_id, fullMessage);
@@ -1079,6 +1200,17 @@ export class JobManager {
         const after = await collectWorkspaceSnapshot(active.meta.cwd);
         gitEvidence = await collectGitEvidence(active.meta.cwd);
         gitEvidence.turn_changed_files = active.before ? workspaceDelta(active.before, after) : undefined;
+        gitEvidence.turn_baseline_ref = active.meta.turn_baseline_ref;
+        if (gitEvidence.turn_changed_files) {
+          gitEvidence.unexpected_changed_files = findUnexpectedChangedFiles(gitEvidence.turn_changed_files, active.meta.allowed_paths);
+          if (gitEvidence.turn_changed_files.length) {
+            try {
+              const patch = await collectTurnPatch(active.meta.cwd, active.meta.turn_baseline_ref, gitEvidence.turn_changed_files);
+              this.store.writeTurnPatch(active.meta.job_id, patch);
+              active.meta.has_turn_diff = true;
+            } catch (err) { artifactErrors.push(`writeTurnPatch failed: ${err instanceof Error ? err.message : String(err)}`); }
+          }
+        }
         const snapshotErrors = [active.before?.error, after.error].filter(Boolean);
         if (snapshotErrors.length) gitEvidence.error = [gitEvidence.error, ...snapshotErrors].filter(Boolean).join("; ");
         if (active.persistBinding && active.meta.session_id && !after.error) {
@@ -1112,6 +1244,13 @@ export class JobManager {
           "Inspect stderr with worker_inspect(job_id, section='stderr'), or pass new_session=true / call worker_session(action='reset') to start a fresh paired session.";
       }
 
+      if (gitEvidence.unexpected_changed_files?.length) {
+        const patchPath = this.store.artifactPath(active.meta.job_id, "turn.patch");
+        const paths = gitEvidence.unexpected_changed_files.map(shellQuote).join(" ");
+        const patchHint = active.meta.has_turn_diff ? `Inspect the saved turn patch at ${patchPath}; ` : "";
+        resumeHint = [resumeHint, `Changes outside allowed_paths: ${gitEvidence.unexpected_changed_files.join(", ")}. ` +
+          `${patchHint}compare with git diff ${active.meta.turn_baseline_ref ?? "HEAD"} -- ${paths} before choosing any rollback.`].filter(Boolean).join("\n");
+      }
       const boundedMsg = truncateHead(fullMessage, MAX_BRIEF_MESSAGE_CHARS);
       const takeover = active.meta.session_id
         ? active.driver.takeoverCommand(active.meta.session_id, active.meta.cwd)
@@ -1152,6 +1291,7 @@ export class JobManager {
           `writeMeta failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      if (artifactErrors.length) brief.error = [active.meta.error, ...artifactErrors].filter(Boolean).join("; ");
       try {
         this.store.writeSummary(active.meta.job_id, brief);
       } catch (err) {
@@ -1165,7 +1305,7 @@ export class JobManager {
         console.error(
           `[commandcodex] artifact persistence warning for ${active.meta.job_id}: ${joined}`,
         );
-        brief.error = brief.error ? `${brief.error}; ${joined}` : joined;
+        brief.error = [active.meta.error, joined].filter(Boolean).join("; ");
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -1181,6 +1321,8 @@ export class JobManager {
       active.meta.duration_ms = durationMs;
       brief = this.briefFromStoredMeta(active.meta);
     } finally {
+      clearInterval(active.progressTimer);
+      active.progressListeners.clear();
       try { this.updateLatestJob(active); }
       catch (err) { console.error("[commandcodex] latest job persistence failed:", err); }
       for (const lock of active.locks) {

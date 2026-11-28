@@ -123,3 +123,21 @@ test("JsonlStreamParser records completed commands once without item.started dup
   assert.deepEqual(snap.commandsRun, ["npm test (exit 0)"]);
   assert.equal(snap.recentActivity.length, 2);
 });
+
+test("reasoning capture replaces lifecycle updates, deduplicates, and remains bounded by entries and UTF-8 bytes", () => {
+  const parser = new JsonlStreamParser();
+  for (const [type, text] of [["item.started", "Inspecting"], ["item.updated", "Inspecting the store"], ["item.completed", "Inspecting the store"]]) {
+    parser.parseLine(JSON.stringify({ type, item: { id: "r1", type: "reasoning", text } }));
+  }
+  assert.deepEqual(parser.getSnapshot().reasoningBlocks, ["Inspecting the store"]);
+  for (let i = 0; i < 100; i++) parser.parseLine(JSON.stringify({ type: "item.completed", item: { id: `r${i + 2}`, type: "reasoning", text: `block-${i}` } }));
+  assert.equal(parser.getSnapshot().reasoningBlocks.length, 80);
+  parser.parseLine(JSON.stringify({ type: "item.completed", item: { id: "large", type: "reasoning", text: "中文🙂".repeat(100000) } }));
+  const blocks = parser.getSnapshot().reasoningBlocks;
+  assert.ok(blocks.reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= 128 * 1024);
+  assert.ok(blocks.every((text) => !text.includes("�")));
+  parser.parseLine('{"type":"turn.failed","error":{"message":"failed despite exit zero"}}');
+  assert.equal(parser.getSnapshot().turnFailed, true);
+  parser.parseLine('{"type":"turn.completed"}');
+  assert.equal(parser.getSnapshot().turnFailed, true);
+});

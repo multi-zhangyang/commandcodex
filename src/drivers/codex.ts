@@ -150,7 +150,8 @@ function assertReadOnlySafeExtraArgs(extraArgs: string[]): void {
 function hasGitAncestor(cwd: string): boolean {
   let current = path.resolve(cwd);
   while (true) {
-    if (fs.existsSync(path.join(current, ".git"))) {
+    const dotGit = path.join(current, ".git");
+    if (fs.existsSync(dotGit) && (fs.statSync(dotGit).isFile() || fs.existsSync(path.join(dotGit, "HEAD")))) {
       return true;
     }
     const parent = path.dirname(current);
@@ -192,6 +193,10 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
   // Place extraArgs before permissionArgs so explicit permissionMode takes final precedence.
   if (req.extraArgs.length > 0) {
     args.push(...req.extraArgs);
+  }
+
+  if (req.reasoningEffort) {
+    args.push("-c", `model_reasoning_effort="${req.reasoningEffort}"`);
   }
 
   if (

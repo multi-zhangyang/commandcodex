@@ -1,5 +1,62 @@
 export type PermissionMode = "inherit" | "read-only" | "workspace-write" | "bypass";
 export type BindingOrigin = "conversation" | "cwd";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+
+export interface ContextPacket {
+  goal?: string;
+  decisions?: string[];
+  constraints?: string[];
+  files?: string[];
+  verify_commands?: string[];
+}
+
+export type ReviewVerdict = "APPROVE" | "REQUEST_CHANGES" | "INCOMPLETE";
+export interface ReviewFinding {
+  severity: "critical" | "high" | "medium" | "low" | "info";
+  file?: string;
+  line?: number;
+  issue: string;
+  suggestion?: string;
+}
+export interface ReviewResult {
+  verdict: ReviewVerdict;
+  summary?: string;
+  findings: ReviewFinding[];
+  parse_error?: string;
+}
+export interface ReviewScope {
+  base_ref?: string;
+  base_sha?: string;
+  head_sha?: string;
+  merge_base_sha?: string;
+  scope_files?: string[];
+}
+export interface ConversationUsageStats {
+  total_input_tokens: number;
+  total_cached_input_tokens: number;
+  total_output_tokens: number;
+  cache_hit_rate: number | null;
+  jobs_with_usage: number;
+  jobs_missing_usage: number;
+  by_session: Record<string, {
+    input_tokens: number;
+    cached_input_tokens: number;
+    output_tokens: number;
+    cache_hit_rate: number | null;
+    jobs: number;
+  }>;
+}
+
+/** Shared persisted evidence, also exposed by running and completed briefs. */
+export interface TurnEvidence {
+  reasoning_effort?: ReasoningEffort;
+  allowed_paths?: string[];
+  turn_baseline_ref?: string;
+  review_scope?: ReviewScope;
+  review_result?: ReviewResult;
+  has_turn_diff?: boolean;
+  has_reasoning?: boolean;
+}
 
 export type JobStatus =
   | "running"
@@ -18,6 +75,8 @@ export type InspectSection =
   | "events"
   | "stderr"
   | "prompt"
+  | "reasoning"
+  | "turn_diff"
   | "diff";
 
 export interface TokenUsage {
@@ -58,6 +117,8 @@ export interface GitEvidence {
   changed_files: string[];
   /** Net file changes between the pre-turn and post-turn workspace snapshots. */
   turn_changed_files?: string[];
+  unexpected_changed_files?: string[];
+  turn_baseline_ref?: string;
   diff_stat: string;
   error?: string;
 }
@@ -77,7 +138,7 @@ export interface SessionBinding {
   updated_at: string;
 }
 
-export interface JobMeta {
+export interface JobMeta extends TurnEvidence {
   job_id: string;
   worker: string;
   kind: JobKind;
@@ -108,7 +169,7 @@ export interface JobMeta {
   logs_truncated?: boolean;
 }
 
-export interface JobBrief {
+export interface JobBrief extends TurnEvidence {
   job_id: string;
   worker: string;
   kind: JobKind;
@@ -142,6 +203,26 @@ export interface JobBrief {
   hint?: string;
 }
 
+export interface HistoryRow {
+  job_id: string;
+  worker: string;
+  kind: JobKind;
+  status: JobStatus;
+  conversation_id?: string;
+  session_id?: string;
+  turn_number: number;
+  timeline_sequence?: number;
+  created_at: string;
+  duration_ms?: number;
+  permission_mode: PermissionMode;
+  reasoning_effort?: ReasoningEffort;
+  usage?: TokenUsage;
+  review_verdict?: ReviewVerdict;
+  has_turn_diff?: boolean;
+  has_reasoning?: boolean;
+  last_message_preview?: string;
+}
+
 export interface WorkerRunRequest {
   jobId: string;
   kind: JobKind;
@@ -151,6 +232,7 @@ export interface WorkerRunRequest {
   sessionId?: string;
   model?: string;
   permissionMode: PermissionMode;
+  reasoningEffort?: ReasoningEffort;
   extraArgs: string[];
   env?: NodeJS.ProcessEnv;
 }

@@ -115,6 +115,18 @@ test("workspace-write explicitly overrides sandbox and approval policy on new an
   }
 });
 
+test("reasoning effort follows inherited extra args and precedes permission overrides for exec and resume", () => {
+  for (const resume of [false, true]) {
+    const args = buildCodexArgs(makeReq({ resume, sessionId: "session", permissionMode: "workspace-write",
+      extraArgs: ["-c", 'model_reasoning_effort="low"'], reasoningEffort: "xhigh" }));
+    const explicit = args.indexOf('model_reasoning_effort="xhigh"');
+    assert.ok(explicit > args.indexOf('model_reasoning_effort="low"'));
+    assert.ok(explicit < args.indexOf('sandbox_mode="workspace-write"'));
+    assert.equal(args[explicit - 1], "-c");
+  }
+  assert.ok(!buildCodexArgs(makeReq()).some((arg) => arg.includes("model_reasoning_effort")));
+});
+
 test("structural extra arguments cannot change workspace or resume selection", () => {
   for (const flag of ["-C", "-C/tmp", "--cd", "--cd=/tmp", "--cwd=/tmp", "--", "-", "--last", "--all"]) {
     assert.throws(() => buildCodexArgs(makeReq({ extraArgs: [flag] })), /Reserved structural/);

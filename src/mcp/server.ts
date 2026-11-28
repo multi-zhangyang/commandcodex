@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { createProgressReporter } from "./progress.js";
 import type { JobManager } from "../jobs/manager.js";
 
 function okResult(payload: unknown) {
@@ -27,6 +28,13 @@ function errResult(err: unknown) {
   };
 }
 
+const reasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh"]).optional()
+  .describe("Optional Codex reasoning effort override; omitted to retain model/CLI defaults.");
+const contextPacketSchema = z.object({
+  goal: z.string().optional(), decisions: z.array(z.string()).optional(), constraints: z.array(z.string()).optional(),
+  files: z.array(z.string()).optional(), verify_commands: z.array(z.string()).optional(),
+}).optional().describe("Bounded context handoff injected only when creating a fresh worker session.");
+
 const permissionModeSchema = z
   .enum(["inherit", "read-only", "workspace-write", "bypass"])
   .optional()
@@ -41,7 +49,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "0.4.0",
+    version: "0.5.0",
   });
 
   server.tool(
@@ -50,6 +58,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       "Automatically starts and binds a fresh worker session on the first turn, and automatically resumes that same bound session on every subsequent turn (including after `agy -c` / `agy -r`). " +
       "Runs synchronously up to wait_seconds (default 45s) and defers cleanly to background status if still working.",
     {
+      context_packet: contextPacketSchema,
+      reasoning_effort: reasoningEffortSchema,
+      allowed_paths: z.array(z.string().min(1)).optional().describe("Advisory relative file/directory boundaries; unexpected turn changes are reported without reverting files."),
       message: z
         .string()
         .min(1)
@@ -83,10 +94,15 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .optional()
         .describe("Hard execution timeout in seconds (default 900)."),
     },
-    async (args) => {
+    async (args, extra) => {
+      const progress = createProgressReporter(extra);
       try {
         const brief = await jobManager.send({
           message: args.message,
+          contextPacket: args.context_packet,
+          reasoningEffort: args.reasoning_effort,
+          allowedPaths: args.allowed_paths,
+          onProgress: progress.onProgress,
           cwd: args.cwd,
           conversationId: args.conversation_id,
           newSession: args.new_session,
@@ -100,7 +116,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         return okResult(brief);
       } catch (err) {
         return errResult(err);
-      }
+      } finally { await progress.close(); }
     },
   );
 
@@ -109,6 +125,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     "Run a read-only code review (default: skeptical adversarial review). " +
       "By default, reuses this conversation's bound paired session so the worker doesn't waste tokens re-reading the entire codebase; set fresh_session=true for a cold blind review.",
     {
+      base_ref: z.string().trim().min(1).optional().describe("Git base ref resolved to pinned commits; review includes branch changes and current dirty files."),
+      reasoning_effort: reasoningEffortSchema,
+      structured: z.boolean().optional().describe("Request and validate a trailing JSON review verdict (default true)."),
       cwd: z.string().min(1).describe("Target repository directory to review."),
       conversation_id: z
         .string()
@@ -142,10 +161,15 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .optional()
         .describe("Max seconds to wait before deferring (default 45, max 55)."),
     },
-    async (args) => {
+    async (args, extra) => {
+      const progress = createProgressReporter(extra);
       try {
         const brief = await jobManager.review({
           cwd: args.cwd,
+          baseRef: args.base_ref,
+          reasoningEffort: args.reasoning_effort,
+          structured: args.structured,
+          onProgress: progress.onProgress,
           conversationId: args.conversation_id,
           freshSession: args.fresh_session,
           mode: args.mode,
@@ -160,7 +184,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         return okResult(brief);
       } catch (err) {
         return errResult(err);
-      }
+      } finally { await progress.close(); }
     },
   );
 
@@ -168,6 +192,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     "worker_session",
     "Inspect, reset, or manually bind the 1:1 Antigravity conversation <-> worker session mapping.",
     {
+      verbose: z.boolean().optional().describe("Return full briefs for history instead of compact rows (default false)."),
       action: z
         .enum(["get", "reset", "bind", "list", "history"])
         .describe("'get' current binding, 'reset' to unbind and start fresh next turn, 'bind' an existing session_id, 'list' all bindings, or 'history' for paginated conversation turns (including reviews and prior sessions)."),
@@ -191,6 +216,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       try {
         const res = jobManager.session({
           action: args.action,
+          verbose: args.verbose,
           limit: args.limit,
           offset: args.offset,
           conversationId: args.conversation_id,
@@ -224,17 +250,19 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .optional()
         .describe("Max seconds to wait (default 45, max 55)."),
     },
-    async (args) => {
+    async (args, extra) => {
+      const progress = createProgressReporter(extra);
       try {
         const brief = await jobManager.wait(
           args.job_id,
           args.wait_seconds,
           args.conversation_id,
+          progress.onProgress,
         );
         return okResult(brief);
       } catch (err) {
         return errResult(err);
-      }
+      } finally { await progress.close(); }
     },
   );
 
@@ -298,7 +326,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     {
       job_id: z.string().min(1).describe("Target job_id."),
       section: z
-        .enum(["summary", "last_message", "events", "stderr", "prompt", "diff"])
+        .enum(["summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff"])
         .describe("Which artifact or diff to read."),
       tail_lines: z
         .number()

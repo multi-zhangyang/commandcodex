@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { RunStore } from "../src/store/run-store.js";
+import { RunStore, aggregateConversationUsage } from "../src/store/run-store.js";
 import type { JobMeta } from "../src/types.js";
 
 function createStore(t: TestContext, maxLogBytes = 4096): { store: RunStore; jobId: string } {
@@ -179,4 +179,35 @@ test("history filters before pagination and orders same-timestamp turns by persi
   assert.deepEqual(reloaded.queryRuns({ conversationId: "unknown" }), []);
   assert.deepEqual(reloaded.queryRuns({ conversationId: "pair", worker: "unavailable" }), []);
   assert.throws(() => store.runDir(".."), /Invalid job_id/);
+});
+
+test("usage aggregation deduplicates jobs, weights cache hits, separates sessions, and handles missing/zero usage", () => {
+  const now = new Date().toISOString();
+  const base: JobMeta = { job_id: "first", worker: "codex", kind: "send", status: "completed", cwd: "/repo",
+    permission_mode: "workspace-write", turn_number: 1, read_only: false, created_at: now, updated_at: now, session_id: "one" };
+  const first = { ...base, usage: { input_tokens: 100, cached_input_tokens: 90, output_tokens: 10 } };
+  const second = { ...base, job_id: "second", session_id: "two", usage: { input_tokens: 900, cached_input_tokens: 0, output_tokens: 20 } };
+  const totals = aggregateConversationUsage([first, second, first, { ...base, job_id: "missing" }]);
+  assert.equal(totals.total_input_tokens, 1000);
+  assert.equal(totals.total_output_tokens, 30);
+  assert.equal(totals.cache_hit_rate, 0.09);
+  assert.equal(totals.jobs_with_usage, 2);
+  assert.equal(totals.jobs_missing_usage, 1);
+  assert.equal(totals.by_session.one.cache_hit_rate, 0.9);
+  assert.equal(totals.by_session.one.jobs, 2);
+  assert.equal(totals.by_session.two.jobs, 1);
+  const empty = aggregateConversationUsage([{ ...base, usage: { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0 } }]);
+  assert.equal(empty.cache_hit_rate, null);
+  assert.equal(empty.jobs_with_usage, 1);
+  assert.equal(empty.by_session.one.cache_hit_rate, null);
+  assert.ok(!JSON.stringify(aggregateConversationUsage([{ ...base, usage: { input_tokens: NaN, output_tokens: Infinity } }])).includes("NaN"));
+});
+
+test("reasoning and immutable turn patch artifacts support bounded inspection", (t) => {
+  const { store, jobId } = createStore(t);
+  store.writeReasoning(jobId, "Reasoning supplied by worker\n");
+  store.writeTurnPatch(jobId, "--- a/file\n+++ b/file\n-old\n+new\n");
+  assert.equal(store.readArtifact(jobId, "reasoning").content, "Reasoning supplied by worker\n");
+  assert.match(store.readArtifact(jobId, "turn_diff").content, /\+new/);
+  assert.equal(store.readArtifact(jobId, "reasoning", { maxChars: 8 }).truncated, true);
 });

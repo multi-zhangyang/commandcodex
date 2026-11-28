@@ -1,9 +1,11 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
-import type { GitEvidence } from "../types.js";
+import type { GitEvidence, ReviewScope } from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -146,4 +148,160 @@ export function fingerprintSnapshot(snapshot: WorkspaceSnapshot): GitFingerprint
 
 export async function collectGitFingerprint(cwd: string): Promise<GitFingerprint | undefined> {
   return fingerprintSnapshot(await collectWorkspaceSnapshot(cwd));
+}
+
+export async function resolveReviewScope(cwd: string, baseRef?: string): Promise<ReviewScope> {
+  const { root, error } = await probe(cwd);
+  if (error) throw new Error(error);
+  if (!root) {
+    if (baseRef !== undefined) throw new Error("base_ref requires a Git repository");
+    return {};
+  }
+  const head = await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  if (!status.ok) throw new Error(status.error);
+  const scope: ReviewScope = { head_sha: head.ok ? head.stdout.trim() : undefined, scope_files: parseStatusFiles(status.stdout) };
+  if (baseRef === undefined) return scope;
+  if (!baseRef.trim()) throw new Error("Invalid base_ref: an empty ref is not allowed");
+  const base = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baseRef}^{commit}`]);
+  if (!base.ok) throw new Error(`Invalid base_ref ${JSON.stringify(baseRef)}: ${base.error}`);
+  if (!head.ok) throw new Error("Cannot review against base_ref before the first HEAD commit");
+  const baseSha = base.stdout.trim();
+  const merge = await runGit(root, ["merge-base", baseSha, scope.head_sha!]);
+  if (!merge.ok) throw new Error(`Cannot resolve merge base: ${merge.error}`);
+  const mergeSha = merge.stdout.trim();
+  const changed = await runGit(root, ["diff", "--name-only", "-z", `${mergeSha}...${scope.head_sha}`, "--"]);
+  if (!changed.ok) throw new Error(changed.error);
+  return { ...scope, base_ref: baseRef, base_sha: baseSha, merge_base_sha: mergeSha,
+    scope_files: [...new Set([...scope.scope_files!, ...changed.stdout.split("\0").filter(Boolean)])].sort() };
+}
+
+/** stash create records tracked preimages without pushing a stash or changing staged content. */
+export async function captureTurnBaseline(cwd: string): Promise<string | undefined> {
+  const { root, error } = await probe(cwd);
+  if (error) throw new Error(error);
+  if (!root) return undefined;
+  const head = await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  if (!head.ok) {
+    if (head.stderr.trim()) throw new Error(head.error);
+    return undefined;
+  }
+  const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=no"]);
+  if (!status.ok) throw new Error(status.error);
+  if (!status.stdout) return head.stdout.trim();
+  const baseline = await runGit(root, ["stash", "create"]);
+  if (!baseline.ok) throw new Error(`Cannot capture turn baseline: ${baseline.error}`);
+  return baseline.stdout.trim() || head.stdout.trim();
+}
+
+function relativePath(value: string): string | undefined {
+  const normalized = path.posix.normalize(value.replaceAll("\\", "/").replace(/^\.\//, ""));
+  if (path.posix.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized) || normalized === ".." || normalized.startsWith("../")) return undefined;
+  return normalized.replace(/\/$/, "") || ".";
+}
+
+export function findUnexpectedChangedFiles(files: string[], allowedPaths?: string[]): string[] | undefined {
+  if (allowedPaths === undefined) return undefined;
+  const allowed = allowedPaths.map(relativePath).filter((value): value is string => value !== undefined);
+  return [...new Set(files.map((file) => relativePath(file) ?? file))].filter((file) =>
+    relativePath(file) === undefined || !allowed.some((prefix) => prefix === "." || file === prefix || file.startsWith(`${prefix}/`))).sort();
+}
+
+const PATCH_NOTICE = "\n...(turn diff truncated; inspect the workspace for omitted content)\n";
+
+function limitPatch(content: Buffer, maxBytes: number, truncated: boolean): string {
+  if (!truncated && content.length <= maxBytes) return content.toString("utf8");
+  const notice = [PATCH_NOTICE, "\n...(truncated)\n", "truncated"].find((text) => Buffer.byteLength(text) <= maxBytes) ?? "!";
+  const available = Math.max(0, maxBytes - Buffer.byteLength(notice));
+  const prefix = new StringDecoder("utf8").write(content.subarray(0, available));
+  const newline = prefix.lastIndexOf("\n");
+  return (newline < 0 ? "" : prefix.slice(0, newline + 1)) + notice;
+}
+
+function diffTrees(cwd: string, maxBytes: number): Promise<{ content: Buffer; truncated: boolean }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", ["diff", "--no-index", "--no-ext-diff", "--no-textconv", "--binary", "--src-prefix=", "--dst-prefix=", "--", "a", "b"],
+      { cwd, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } });
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let truncated = false;
+    let stderr = "";
+    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("Turn diff timed out")); }, 5000);
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (bytes < maxBytes) {
+        const part = chunk.subarray(0, maxBytes - bytes);
+        chunks.push(part); bytes += part.length;
+      }
+      if (chunk.length > 0 && bytes >= maxBytes) { truncated = true; child.kill("SIGTERM"); }
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-2000); });
+    child.once("error", (err) => { clearTimeout(timer); reject(err); });
+    child.once("close", (code) => {
+      clearTimeout(timer);
+      if (!truncated && code !== 0 && code !== 1) reject(new Error(`Cannot collect turn diff: ${stderr}`));
+      else resolve({ content: Buffer.concat(chunks), truncated });
+    });
+  });
+}
+
+/** Only selected paths are copied. Symlinks are preserved, never followed into external files. */
+export async function collectTurnPatch(cwd: string, baselineRef: string | undefined, turnChangedFiles: string[], maxBytes = 512 * 1024): Promise<string> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("maxBytes must be a positive safe integer");
+  const { root, error } = await probe(cwd);
+  if (error) throw new Error(error);
+  if (!root) return "(turn diff unavailable outside a Git repository)\n";
+  const files = [...new Set(turnChangedFiles)];
+  for (const file of files) {
+    const relative = path.relative(root, path.resolve(root, file));
+    if (!file || !relative || path.isAbsolute(file) || relative === ".." || relative.startsWith(`..${path.sep}`)) throw new Error("Invalid turn diff path");
+  }
+  if (!files.length) return "";
+  const temp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "commandcodex-turn-"));
+  const before = path.join(temp, "a");
+  const after = path.join(temp, "b");
+  let budget = Math.max(1024 * 1024, maxBytes * 8);
+  let omitted = false;
+  try {
+    await fs.promises.mkdir(before);
+    await fs.promises.mkdir(after);
+    const entries = new Map<string, { mode: string; oid: string; size: number }>();
+    if (baselineRef) {
+      const ref = await runGit(root, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${baselineRef}^{commit}`]);
+      if (!ref.ok) throw new Error(`Invalid turn baseline: ${ref.error}`);
+      const tree = await runGit(root, ["ls-tree", "-r", "-z", "-l", "--full-tree", ref.stdout.trim(), "--", ...files.map((file) => `:(literal)${file}`)]);
+      if (!tree.ok) throw new Error(tree.error);
+      for (const record of tree.stdout.split("\0").filter(Boolean)) {
+        const tab = record.indexOf("\t");
+        const [mode, type, oid, size] = record.slice(0, tab).split(/\s+/);
+        if (type === "blob") entries.set(record.slice(tab + 1), { mode, oid, size: Number(size) });
+        else omitted = true;
+      }
+    }
+    for (const file of files) {
+      const entry = entries.get(file);
+      let stat: fs.Stats | undefined;
+      try { stat = await fs.promises.lstat(path.join(root, file)); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+      const cost = (entry?.size ?? 0) + (stat?.size ?? 0);
+      if (cost > budget || (stat && !stat.isFile() && !stat.isSymbolicLink() && !stat.isDirectory())) { omitted = true; continue; }
+      budget -= cost;
+      if (entry) {
+        const { stdout } = await execFileAsync("git", ["cat-file", "blob", entry.oid], { cwd: root, encoding: "buffer", timeout: 5000, maxBuffer: Math.max(1024, entry.size + 1) });
+        const target = path.join(before, file);
+        await fs.promises.mkdir(path.dirname(target), { recursive: true });
+        if (entry.mode === "120000") await fs.promises.symlink(stdout.toString("utf8"), target);
+        else { await fs.promises.writeFile(target, stdout); await fs.promises.chmod(target, entry.mode === "100755" ? 0o755 : 0o644); }
+      }
+      if (stat) {
+        const target = path.join(after, file);
+        await fs.promises.mkdir(path.dirname(target), { recursive: true });
+        if (stat.isSymbolicLink()) await fs.promises.symlink(await fs.promises.readlink(path.join(root, file)), target);
+        else if (stat.isFile()) { await fs.promises.copyFile(path.join(root, file), target); await fs.promises.chmod(target, stat.mode & 0o777); }
+        else await fs.promises.mkdir(target, { recursive: true });
+      }
+    }
+    const diff = await diffTrees(temp, maxBytes);
+    return limitPatch(diff.content, maxBytes, diff.truncated || omitted);
+  } finally { await fs.promises.rm(temp, { recursive: true, force: true }); }
 }
