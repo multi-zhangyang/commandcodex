@@ -7,6 +7,8 @@ import {
   collectFullDiff,
   collectGitEvidence,
   collectTurnChangedFiles,
+  collectRemovedUntrackedFiles,
+  collectTouchedIgnoredFiles,
   collectWorkspaceSnapshot,
   collectTurnPatch,
   collectTurnDiffStat,
@@ -43,6 +45,7 @@ import type {
   PermissionMode,
   ReviewMode,
   SessionBinding,
+  TokenUsage,
   WorkerDriver,
   WorkerHandle,
 } from "../types.js";
@@ -65,6 +68,8 @@ export function projectBriefForMcp(brief: JobBrief, detail: BriefDetail = "compa
       is_git_repo: git.is_git_repo, branch: git.branch,
       repo_dirty_count: git.repo_dirty_count ?? git.changed_files?.length,
       turn_changed_files: git.turn_changed_files, turn_diff_stat: git.turn_diff_stat,
+      ...(git.removed_untracked_files?.length ? { removed_untracked_files: git.removed_untracked_files } : {}),
+      ...(git.edited_ignored_files?.length ? { edited_ignored_files: git.edited_ignored_files } : {}),
       unexpected_changed_files: git.unexpected_changed_files, turn_baseline_ref: git.turn_baseline_ref, error: git.error,
     } : undefined,
   };
@@ -79,16 +84,18 @@ interface ActiveJob {
   startedAtMs: number;
   completionPromise: Promise<JobBrief>;
   resolveCompletion: (brief: JobBrief) => void;
-  timeoutTimer: NodeJS.Timeout;
+  timeoutTimer?: NodeJS.Timeout;
+  idleTimer?: NodeJS.Timeout;
+  activeCommands: Map<string, { command: string; phase: "testing" | "editing" | "executing" }>;
   activityTimer?: NodeJS.Timeout;
   lastActivityPersistMs: number;
   lastBridgeWriteMs: number;
-  lastBridgeActivity?: string;
   before?: WorkspaceSnapshot;
   locks: FileLock[];
   settled: boolean;
   persistBinding: boolean;
   resumedSession: boolean;
+  sessionUsageBaseline?: TokenUsage;
   existingCreatedAt?: string;
   structuredReview: boolean;
   progressListeners: Set<ProgressListener>;
@@ -112,7 +119,9 @@ export interface SendInput {
   permissionMode?: PermissionMode;
   extraArgs?: string[];
   waitSeconds?: number;
+  async?: boolean;
   timeoutSeconds?: number;
+  idleTimeoutSeconds?: number;
   newSession?: boolean;
 }
 
@@ -130,7 +139,9 @@ export interface ReviewInput {
   model?: string;
   extraArgs?: string[];
   waitSeconds?: number;
+  async?: boolean;
   timeoutSeconds?: number;
+  idleTimeoutSeconds?: number;
   freshSession?: boolean;
 }
 
@@ -295,8 +306,9 @@ export class JobManager {
         : permissionMode === "workspace-write" && this.config.defaultWorkspaceNetwork ? true : undefined,
       extraArgs: input.extraArgs ?? this.config.extraArgs,
 
-      waitSeconds: input.waitSeconds,
+      waitSeconds: input.async === true ? 0 : input.waitSeconds,
       timeoutSeconds: input.timeoutSeconds,
+      idleTimeoutSeconds: input.idleTimeoutSeconds,
       readOnly,
       persistBinding: true,
     });
@@ -338,8 +350,9 @@ export class JobManager {
       permissionMode: "read-only",
       extraArgs: effectiveExtraArgs,
 
-      waitSeconds: input.waitSeconds,
+      waitSeconds: input.async === true ? 0 : input.waitSeconds,
       timeoutSeconds: input.timeoutSeconds,
+      idleTimeoutSeconds: input.idleTimeoutSeconds,
       readOnly: true,
       persistBinding: false,
     });
@@ -433,6 +446,9 @@ export class JobManager {
         turn_count: existing?.session_id === input.sessionId.trim() && existing.worker === driver.name ? existing.turn_count : 0,
         last_job_id: existing?.session_id === input.sessionId.trim() && existing.worker === driver.name ? existing.last_job_id : "",
         latest_job_id: existing?.latest_job_id,
+        last_session_turn_job_id: undefined,
+        last_session_usage: undefined,
+        last_session_usage_job_id: undefined,
         created_at: existing?.created_at ?? now,
         updated_at: now,
       };
@@ -735,6 +751,10 @@ export class JobManager {
     if (!active.meta.conversation_id) return;
     this.bindingStore.update(active.meta.conversation_id, (binding) => ({
       ...binding, latest_job_id: active.meta.job_id,
+      ...(binding.session_id === active.meta.session_id ? { last_session_turn_job_id: active.meta.job_id } : {}),
+      ...(active.meta.session_usage && binding.session_id === active.meta.session_id ? {
+        last_session_usage: active.meta.session_usage, last_session_usage_job_id: active.meta.job_id,
+      } : {}),
       last_permission_mode: active.meta.permission_mode, updated_at: new Date().toISOString(),
     }));
   }
@@ -772,18 +792,29 @@ export class JobManager {
     const now = Date.now();
     active.meta.last_activity_at = new Date(now).toISOString();
     active.meta.updated_at = active.meta.last_activity_at;
+    const prevPhase = active.meta.phase;
     if (event) {
-      const prevPhase = active.meta.phase;
       if (["command", "file_change", "reasoning", "agent_message", "turn_completed"].includes(event.kind) && active.meta.phase === "reconnecting") {
         active.meta.last_error = undefined;
       }
       switch (event.kind) {
-        case "command":
-          active.meta.current_activity = `${event.exitCode === undefined ? "running" : "finished"}: ${event.command ?? "command"}`.slice(0, 300);
-          active.meta.phase = event.exitCode !== undefined ? undefined
-            : /\b(vitest|jest|pytest|playwright|mocha|ava|tap|cargo\s+test|go\s+test|node\s+--test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test)\b/i.test(event.command ?? "") ? "testing"
-            : /\bapply_patch\b/i.test(event.command ?? "") ? "editing" : "executing";
+        case "command": {
+          const command = event.command ?? "command";
+          const completed = event.exitCode !== undefined || /^(completed|failed|cancelled|item\.completed)$/i.test(event.status ?? "");
+          if (completed) {
+            const key = event.itemId ?? [...active.activeCommands].find(([, value]) => value.command === command)?.[0]
+              ?? active.activeCommands.keys().next().value;
+            if (key !== undefined) active.activeCommands.delete(key);
+          } else {
+            const phase = /\b(vitest|jest|pytest|playwright|mocha|ava|tap|cargo\s+test|go\s+test|node\s+--test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test)\b/i.test(command) ? "testing"
+              : /\bapply_patch\b/i.test(command) ? "editing" : "executing";
+            active.activeCommands.set(event.itemId ?? command, { command, phase });
+          }
+          const current = [...active.activeCommands.values()].at(-1);
+          active.meta.phase = current?.phase ?? "thinking";
+          active.meta.current_activity = current ? `running: ${current.command}`.slice(0, 300) : "thinking";
           break;
+        }
         case "file_change": active.meta.phase = "editing"; active.meta.current_activity = `editing: ${event.files?.join(", ") ?? "files"}`.slice(0, 300); break;
         case "reasoning": active.meta.phase = "thinking"; active.meta.current_activity = "thinking"; break;
         case "agent_message": active.meta.phase = "responding"; active.meta.current_activity = "responding"; break;
@@ -800,12 +831,10 @@ export class JobManager {
           }
           break;
       }
-      if (active.meta.status === "running" && (active.meta.phase !== prevPhase ||
-          (active.meta.current_activity !== active.lastBridgeActivity && now - active.lastBridgeWriteMs >= 1000))) {
-        this.waitBridge.writeRunning(active.meta);
-        active.lastBridgeWriteMs = now;
-        active.lastBridgeActivity = active.meta.current_activity;
-      }
+    }
+    if (active.meta.status === "running" && (active.meta.phase !== prevPhase || now - active.lastBridgeWriteMs >= 1000)) {
+      this.waitBridge.writeRunning(active.meta);
+      active.lastBridgeWriteMs = now;
     }
     this.notifyProgress(active);
     const persist = () => {
@@ -834,6 +863,22 @@ export class JobManager {
     }
   }
 
+  private resetIdleTimer(active: ActiveJob): void {
+    if (active.settled || active.meta.status !== "running") return;
+    const idleTimeoutSec = active.meta.idle_timeout_seconds ?? 0;
+    if (idleTimeoutSec <= 0) return;
+    clearTimeout(active.idleTimer);
+    active.idleTimer = setTimeout(() => {
+      if (active.settled || active.meta.status !== "running") return;
+      active.meta.status = "timed_out";
+      const elapsedSec = Math.round((Date.now() - active.startedAtMs) / 1000);
+      active.meta.error = `Timed out after ${idleTimeoutSec}s of inactivity (elapsed ${elapsedSec}s)`;
+      this.scheduleGroupCleanup(active.meta.job_id, active.handle, 3200);
+      active.handle.cancel();
+    }, idleTimeoutSec * 1000);
+    active.idleTimer.unref();
+  }
+
   private assertNotBusy(conversationId: string, cwd: string): void {
     if (this.closing) throw new Error("Supervisor is shutting down");
     this.reconcileOrphans();
@@ -841,7 +886,7 @@ export class JobManager {
     if (convJob) {
       throw new Error(
         `Conversation "${conversationId}" already has an active turn running (job: ${convJob}). ` +
-          `await_command: ${this.waitBridge.awaitCommand(convJob, this.store.getMeta(convJob)?.timeout_seconds)}. ` +
+          `await_command: ${this.waitBridge.awaitCommand(convJob)}. ` +
           "Wait for it with worker_wait or abort it with worker_cancel before sending another turn.",
       );
     }
@@ -849,7 +894,7 @@ export class JobManager {
     if (cwdJob) {
       throw new Error(
         `Working directory "${cwd}" already has an active turn running (job: ${cwdJob}). ` +
-          `await_command: ${this.waitBridge.awaitCommand(cwdJob, this.store.getMeta(cwdJob)?.timeout_seconds)}. ` +
+          `await_command: ${this.waitBridge.awaitCommand(cwdJob)}. ` +
           "Wait for it with worker_wait or abort it with worker_cancel before sending another turn.",
       );
     }
@@ -919,6 +964,27 @@ export class JobManager {
     return Math.min(this.config.maxWaitSeconds, Math.max(0, seconds));
   }
 
+  private recordUsage(active: ActiveJob, usage: TokenUsage): void {
+    active.meta.usage = usage;
+    active.meta.turn_usage = undefined;
+    if (active.driver.capabilities?.usageMode !== "cumulative") {
+      active.meta.turn_usage = usage;
+      return;
+    }
+    active.meta.session_usage = usage;
+    if (!active.resumedSession) {
+      active.meta.turn_usage = usage;
+      return;
+    }
+    const baseline = active.sessionUsageBaseline;
+    const fields = ["input_tokens", "cached_input_tokens", "output_tokens"] as const;
+    if (baseline && fields.every((field) => usage[field] === undefined ||
+        (baseline[field] !== undefined && usage[field]! >= baseline[field]!))) {
+      active.meta.turn_usage = Object.fromEntries(fields.filter((field) => usage[field] !== undefined)
+        .map((field) => [field, usage[field]! - baseline[field]!]));
+    }
+  }
+
   private persistBindingRecord(
     active: ActiveJob,
     fp?: GitFingerprint,
@@ -937,6 +1003,11 @@ export class JobManager {
       latest_job_id: active.meta.job_id,
       last_permission_mode: active.meta.permission_mode,
       last_job_id: active.meta.job_id,
+      last_session_turn_job_id: active.meta.job_id,
+      last_session_usage: active.meta.session_usage ??
+        (active.resumedSession && prev?.session_id === active.meta.session_id ? prev.last_session_usage : undefined),
+      last_session_usage_job_id: active.meta.session_usage ? active.meta.job_id
+        : active.resumedSession && prev?.session_id === active.meta.session_id ? prev.last_session_usage_job_id : undefined,
       last_git_fingerprint: fp?.fingerprint ?? (active.resumedSession ? prev?.last_git_fingerprint : undefined),
       last_git_files: fp?.files ?? (active.resumedSession ? prev?.last_git_files : undefined),
       created_at: active.existingCreatedAt ?? (active.resumedSession ? prev?.created_at : undefined) ?? now,
@@ -966,6 +1037,7 @@ export class JobManager {
 
     waitSeconds?: number;
     timeoutSeconds?: number;
+    idleTimeoutSeconds?: number;
     readOnly: boolean;
     persistBinding: boolean;
   }): Promise<JobBrief> {
@@ -990,6 +1062,10 @@ export class JobManager {
     const resume = Boolean(existingBinding && existingBinding.worker === driver.name && driver.capabilities?.resume !== false);
     const sessionId = resume ? existingBinding!.session_id : undefined;
     const parentJobId = resume ? existingBinding!.latest_job_id || existingBinding!.last_job_id : undefined;
+    const sessionUsageBaseline = resume && existingBinding?.last_session_usage &&
+      existingBinding.session_id === sessionId && existingBinding.last_session_usage_job_id ===
+        (existingBinding.last_session_turn_job_id ?? existingBinding.latest_job_id ?? existingBinding.last_job_id)
+      ? existingBinding.last_session_usage : undefined;
     const turnNumber = resume ? existingBinding!.turn_count + 1 : 1;
     const now = new Date().toISOString();
     const meta: JobMeta = {
@@ -1008,6 +1084,7 @@ export class JobManager {
       current_activity: "preparing workspace snapshot",
       phase: "preparing",
       timeout_seconds: params.timeoutSeconds ?? this.config.defaultTimeoutSeconds,
+      idle_timeout_seconds: params.idleTimeoutSeconds ?? this.config.defaultIdleTimeoutSeconds,
       model: params.model,
       conversation_id: params.conversationId,
       session_id: sessionId,
@@ -1036,19 +1113,19 @@ export class JobManager {
       resolveCompletion = resolve;
     });
 
-    const timeoutSec = Math.max(
-      1,
-      params.timeoutSeconds ?? this.config.defaultTimeoutSeconds,
-    );
-    const timeoutTimer = setTimeout(() => {
-      const job = this.activeJobs.get(jobId);
-      if (!job || job.settled) return;
-      job.meta.status = "timed_out";
-      job.meta.error = `Timed out after ${timeoutSec}s`;
-      this.scheduleGroupCleanup(jobId, job.handle, 3200);
-      job.handle.cancel();
-    }, timeoutSec * 1000);
-    timeoutTimer.unref();
+    const timeoutSec = params.timeoutSeconds ?? this.config.defaultTimeoutSeconds;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    if (timeoutSec > 0) {
+      timeoutTimer = setTimeout(() => {
+        const job = this.activeJobs.get(jobId);
+        if (!job || job.settled || job.meta.status !== "running") return;
+        job.meta.status = "timed_out";
+        job.meta.error = `Timed out after ${timeoutSec}s`;
+        this.scheduleGroupCleanup(jobId, job.handle, 3200);
+        job.handle.cancel();
+      }, timeoutSec * 1000);
+      timeoutTimer.unref();
+    }
 
     const active: ActiveJob = {
       meta,
@@ -1059,13 +1136,14 @@ export class JobManager {
       completionPromise,
       resolveCompletion,
       timeoutTimer,
+      activeCommands: new Map(),
       lastActivityPersistMs: Date.now(),
       lastBridgeWriteMs: Date.now(),
-      lastBridgeActivity: meta.current_activity,
       locks,
       settled: false,
       persistBinding: params.persistBinding,
       resumedSession: resume,
+      sessionUsageBaseline,
       existingCreatedAt: resume ? existingBinding?.created_at : undefined,
       structuredReview: params.reviewInput?.structured !== false,
       progressListeners: new Set(),
@@ -1089,6 +1167,9 @@ export class JobManager {
         if (!resume && params.kind === "send" && this.config.executorCharter) {
           params.prompt = `${this.config.executorCharter}\n\n${params.prompt}`;
         }
+        if (params.kind === "send" && params.allowedPaths?.length) {
+          params.prompt = `[Scope guardrail: Only modify files within allowed_paths: ${params.allowedPaths.join(", ")}. Do not modify files outside this scope, including gitignored local docs/configs, unless explicitly instructed.]\n\n${params.prompt}`;
+        }
         this.store.writeMeta(active.meta);
         fs.writeFileSync(this.store.artifactPath(jobId, "prompt.md"), params.prompt, "utf8");
         if (resume && existingBinding && !active.before.error) {
@@ -1104,6 +1185,11 @@ export class JobManager {
           return active.completionPromise;
         }
         if (params.kind === "review") this.updateLatestJob(active);
+        let spawned = false;
+        if (resume && existingBinding && existingBinding.session_id === sessionId) {
+          this.bindingStore.update(params.conversationId, (binding) => binding.session_id === sessionId
+            ? { ...binding, last_session_turn_job_id: jobId } : binding);
+        }
         const handle = driver.start(
           {
             jobId,
@@ -1119,8 +1205,13 @@ export class JobManager {
             extraArgs: params.extraArgs,
           },
           {
-            onActivity: () => this.recordActivity(active),
+            onActivity: () => {
+              this.resetIdleTimer(active);
+              this.recordActivity(active);
+            },
             onSpawned: (pid) => {
+              spawned = true;
+              this.resetIdleTimer(active);
               active.meta.pid = pid;
               active.meta.pgid = pid;
               for (const lock of active.locks) {
@@ -1139,6 +1230,7 @@ export class JobManager {
               }
             },
             onStdoutLine: (line) => {
+              this.resetIdleTimer(active);
               this.recordActivity(active);
               try {
                 const appendResult = this.store.appendEventLine(jobId, line);
@@ -1160,12 +1252,13 @@ export class JobManager {
                 for (const ev of events) {
                   this.recordActivity(active, ev);
                   if (ev.sessionId && active.meta.session_id !== ev.sessionId) {
+                    active.sessionUsageBaseline = undefined;
                     active.meta.session_id = ev.sessionId;
                     metaChanged = true;
                     sessionCaptured = true;
                   }
                   if (ev.usage) {
-                    active.meta.usage = ev.usage;
+                    this.recordUsage(active, ev.usage);
                     metaChanged = true;
                   }
                 }
@@ -1184,6 +1277,7 @@ export class JobManager {
               }
             },
             onStderrChunk: (chunk) => {
+              this.resetIdleTimer(active);
               this.recordActivity(active);
               this.recordStderr(active, chunk);
               try {
@@ -1206,9 +1300,11 @@ export class JobManager {
           },
         );
         active.handle = handle;
+        if (!spawned) this.resetIdleTimer(active);
       } catch (err) {
         active.settled = true;
         clearTimeout(timeoutTimer);
+        clearTimeout(active.idleTimer);
         clearTimeout(active.activityTimer);
         for (const lock of locks) lock.release();
         this.activeJobs.delete(jobId);
@@ -1274,6 +1370,7 @@ export class JobManager {
     this.recordStderr(active, "\n");
     active.settled = true;
     clearTimeout(active.timeoutTimer);
+    clearTimeout(active.idleTimer);
     clearTimeout(active.activityTimer);
 
     let brief: JobBrief | undefined;
@@ -1287,7 +1384,7 @@ export class JobManager {
         active.meta.session_id = snap.sessionId;
       }
       if (snap.usage) {
-        active.meta.usage = snap.usage;
+        this.recordUsage(active, snap.usage);
       }
 
       const finishedAt = new Date().toISOString();
@@ -1345,22 +1442,40 @@ export class JobManager {
       }
 
       let gitEvidence;
+      let outsideRepo: string[] = [];
       try {
         const after = await collectWorkspaceSnapshot(active.meta.cwd);
         gitEvidence = await collectGitEvidence(active.meta.cwd);
         gitEvidence.repo_dirty_count = gitEvidence.changed_files?.length ?? 0;
         gitEvidence.turn_changed_files = active.before ? await collectTurnChangedFiles(active.before, after) : undefined;
         gitEvidence.turn_baseline_ref = active.meta.turn_baseline_ref;
+        const touched = after.root
+          ? await collectTouchedIgnoredFiles(after.root, active.meta.cwd, snap.filesTouched)
+          : { ignored: [], outsideRepo: [] };
+        outsideRepo = touched.outsideRepo;
+        if (touched.ignored.length) gitEvidence.edited_ignored_files = touched.ignored;
+        if (touched.error) gitEvidence.error = [gitEvidence.error, touched.error].filter(Boolean).join("; ");
+        const removed = active.before && gitEvidence.turn_changed_files
+          ? await collectRemovedUntrackedFiles(active.before, after, gitEvidence.turn_changed_files) : [];
+        if (removed.length) gitEvidence.removed_untracked_files = removed;
+        const removedSet = new Set(removed);
+        if (gitEvidence.turn_changed_files || touched.ignored.length || outsideRepo.length) {
+          gitEvidence.unexpected_changed_files = findUnexpectedChangedFiles([
+            ...(gitEvidence.turn_changed_files ?? []),
+            ...touched.ignored, ...outsideRepo,
+          ].filter((file) => !removedSet.has(file)), active.meta.allowed_paths,
+          path.relative(active.before?.root ?? active.meta.cwd, active.meta.cwd).replaceAll(path.sep, "/"));
+        }
         if (gitEvidence.turn_changed_files) {
-          gitEvidence.unexpected_changed_files = findUnexpectedChangedFiles(gitEvidence.turn_changed_files, active.meta.allowed_paths,
-            path.relative(active.before?.root ?? active.meta.cwd, active.meta.cwd).replaceAll(path.sep, "/"));
-          if (gitEvidence.turn_changed_files.length) {
+          const excluded = new Set([...touched.ignored, ...outsideRepo]);
+          const patchFiles = gitEvidence.turn_changed_files.filter((file) => !excluded.has(file));
+          if (patchFiles.length) {
             try {
               gitEvidence.turn_diff_stat = await collectTurnDiffStat(active.meta.cwd, active.meta.turn_baseline_ref,
-                gitEvidence.turn_changed_files, active.before?.untracked);
+                patchFiles, active.before?.untracked);
             } catch (err) { artifactErrors.push(`collectTurnDiffStat failed: ${err instanceof Error ? err.message : String(err)}`); }
             try {
-              const patch = await collectTurnPatch(active.meta.cwd, active.meta.turn_baseline_ref, gitEvidence.turn_changed_files,
+              const patch = await collectTurnPatch(active.meta.cwd, active.meta.turn_baseline_ref, patchFiles,
                 undefined, active.before?.untracked);
               this.store.writeTurnPatch(active.meta.job_id, patch);
               active.meta.has_turn_diff = true;
@@ -1402,10 +1517,19 @@ export class JobManager {
 
       if (gitEvidence.unexpected_changed_files?.length) {
         const patchPath = this.store.artifactPath(active.meta.job_id, "turn.patch");
-        const paths = gitEvidence.unexpected_changed_files.map(shellQuote).join(" ");
+        const ignored = new Set(gitEvidence.edited_ignored_files ?? []);
+        const outside = new Set(outsideRepo);
+        const paths = gitEvidence.unexpected_changed_files.filter((file) => !ignored.has(file) && !outside.has(file) &&
+          !path.isAbsolute(file) && file !== ".." && !file.startsWith("../")).map(shellQuote).join(" ");
         const patchHint = active.meta.has_turn_diff ? `Inspect the saved turn patch at ${patchPath}; ` : "";
+        const diffHint = paths ? `compare with git diff ${active.meta.turn_baseline_ref ?? "HEAD"} -- ${paths} before choosing any rollback.` : "";
+        const ignoredHint = gitEvidence.unexpected_changed_files.filter((file) => ignored.has(file));
+        const outsideHint = gitEvidence.unexpected_changed_files.filter((file) => outside.has(file));
         resumeHint = [resumeHint, `Changes outside allowed_paths: ${gitEvidence.unexpected_changed_files.join(", ")}. ` +
-          `${patchHint}compare with git diff ${active.meta.turn_baseline_ref ?? "HEAD"} -- ${paths} before choosing any rollback.`].filter(Boolean).join("\n");
+          patchHint + diffHint,
+          ignoredHint.length ? `Ignored edits (not included in the saved patch): ${ignoredHint.join(", ")}.` : undefined,
+          outsideHint.length ? `Paths outside the repository (not included in the saved patch): ${outsideHint.join(", ")}.` : undefined,
+        ].filter(Boolean).join("\n");
       }
       const boundedMsg = truncateHead(fullMessage, this.config.maxBriefChars ?? DEFAULT_MAX_BRIEF_MESSAGE_CHARS);
       const takeover = active.meta.session_id
@@ -1427,6 +1551,8 @@ export class JobManager {
         duration_ms: durationMs,
         exit_code: active.meta.exit_code,
         usage: active.meta.usage,
+        turn_usage: active.meta.turn_usage,
+        session_usage: active.meta.session_usage,
         git_evidence: gitEvidence,
         commands_run: snap.commandsRun.slice(-8).map((c) => clipLabel(c, 120)),
         last_message: boundedMsg.content || undefined,
@@ -1529,13 +1655,15 @@ export class JobManager {
       resumed_session: active.resumedSession,
       duration_ms: Date.now() - active.startedAtMs,
       usage: active.meta.usage ?? snap.usage,
+      turn_usage: active.meta.turn_usage,
+      session_usage: active.meta.session_usage,
       logs_truncated: active.meta.logs_truncated || undefined,
       commands_run: snap.commandsRun.slice(-3).map((c) => clipLabel(c, 100)),
       recent_activity: [...new Set(snap.recentActivity)].slice(-3).map((a) => clipLabel(a, 120)),
       errors: snap.errors.length > 0 ? snap.errors : undefined,
       takeover_command: takeover || undefined,
       watch_command: `commandcodex watch ${active.meta.job_id}`,
-      await_command: this.waitBridge.awaitCommand(active.meta.job_id, active.meta.timeout_seconds),
+      await_command: this.waitBridge.awaitCommand(active.meta.job_id),
       artifacts_dir: this.store.runDir(active.meta.job_id),
       hint:
         "Still running. For zero-polling wakeup, run await_command in background (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=300) and wait for completion; or call worker_wait later.",
@@ -1557,6 +1685,8 @@ export class JobManager {
       duration_ms: meta.duration_ms ?? (meta.status === "running" ? Math.max(0, Date.now() - Date.parse(meta.created_at)) : 0),
       exit_code: meta.exit_code,
       usage: meta.usage,
+      turn_usage: meta.turn_usage,
+      session_usage: meta.session_usage,
       logs_truncated: meta.logs_truncated || undefined,
       commands_run: [],
       error: meta.error,
@@ -1564,7 +1694,7 @@ export class JobManager {
         ? this.resolveTakeoverCommand(meta.worker, meta.session_id, meta.cwd)
         : undefined,
       watch_command: `commandcodex watch ${meta.job_id}`,
-      await_command: meta.status === "running" ? this.waitBridge.awaitCommand(meta.job_id, meta.timeout_seconds) : undefined,
+      await_command: meta.status === "running" ? this.waitBridge.awaitCommand(meta.job_id) : undefined,
       artifacts_dir: this.store.runDir(meta.job_id),
     };
   }

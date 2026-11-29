@@ -49,7 +49,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "1.0.0",
+    version: "1.1.0",
   });
 
   server.tool(
@@ -91,10 +91,15 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .describe("Max seconds to wait (default from config, normally 45s; COMMANDCODEX_MAX_WAIT_SECONDS defaults to 55, configurable 5..300)."),
       timeout_seconds: z
         .number()
-        .min(10)
-        .max(7200)
+        .min(0)
+        .max(86400)
+        .refine((v) => v === 0 || v >= 10, "timeout_seconds must be 0 or between 10 and 86400")
         .optional()
-        .describe("Hard execution timeout in seconds (default 900)."),
+        .describe("Hard execution timeout in seconds (default 3600; 0 disables the wall-clock timeout)."),
+      idle_timeout_seconds: z.number().min(0).max(86400)
+        .refine((v) => v === 0 || v >= 10, "idle_timeout_seconds must be 0 or between 10 and 86400")
+        .optional().describe("Inactivity timeout in seconds (default 0, disabled; set e.g. 600 for automatic hang-kill)."),
+      async: z.boolean().optional().describe("Return immediately after launch with running status and await_command (equivalent to wait_seconds=0; recommended for medium/large tasks)."),
     },
     async (args, extra) => {
       const progress = createProgressReporter(extra);
@@ -114,7 +119,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           networkAccess: args.network_access,
           extraArgs: args.extra_args,
           waitSeconds: args.wait_seconds,
+          async: args.async,
           timeoutSeconds: args.timeout_seconds,
+          idleTimeoutSeconds: args.idle_timeout_seconds,
         });
         return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
       } catch (err) {
@@ -156,8 +163,13 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       worker: z.string().optional().describe("Worker driver name (default: 'codex')."),
       model: z.string().optional().describe("Optional model override."),
       extra_args: z.array(z.string()).optional().describe("Optional pass-through CLI flags."),
-      timeout_seconds: z.number().min(10).max(7200).optional()
-        .describe("Hard execution timeout in seconds (default 900)."),
+      timeout_seconds: z.number().min(0).max(86400)
+        .refine((v) => v === 0 || v >= 10, "timeout_seconds must be 0 or between 10 and 86400")
+        .optional().describe("Hard execution timeout in seconds (default 3600; 0 disables the wall-clock timeout)."),
+      idle_timeout_seconds: z.number().min(0).max(86400)
+        .refine((v) => v === 0 || v >= 10, "idle_timeout_seconds must be 0 or between 10 and 86400")
+        .optional().describe("Inactivity timeout in seconds (default 0, disabled; set e.g. 600 for automatic hang-kill)."),
+      async: z.boolean().optional().describe("Return immediately after launch with running status and await_command (equivalent to wait_seconds=0; recommended for medium/large tasks)."),
       wait_seconds: z
         .number()
         .min(0)
@@ -183,7 +195,9 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           model: args.model,
           extraArgs: args.extra_args,
           waitSeconds: args.wait_seconds,
+          async: args.async,
           timeoutSeconds: args.timeout_seconds,
+          idleTimeoutSeconds: args.idle_timeout_seconds,
         });
         return okResult(projectBriefForMcp(brief, args.detail ?? "compact"));
       } catch (err) {

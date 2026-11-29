@@ -257,10 +257,13 @@ test("manager phases classify commands, detect split stderr reconnects and clear
   assert.equal(f.status(job).phase, "preparing");
   for (const command of ["npm test", "pnpm test", "vitest run", "cargo test", "node --test test/a.js", "go test ./..."]) {
     f.command(command); assert.equal(f.status(job).phase, "testing");
+    f.command(command, 0); assert.equal(f.status(job).phase, "thinking");
   }
   f.command("apply_patch patch"); assert.equal(f.status(job).phase, "editing");
+  f.command("apply_patch patch", 0); assert.equal(f.status(job).phase, "thinking");
   f.command("git status"); assert.equal(f.status(job).phase, "executing");
-  f.command("git status", 0); assert.equal(f.status(job).phase, undefined);
+  f.command("git status", 0); assert.equal(f.status(job).phase, "thinking");
+  assert.equal(f.status(job).current_activity, "thinking");
   f.emit({ type: "error", message: "Reconnecting..." });
   assert.equal(f.status(job).phase, "reconnecting");
   assert.equal(f.status(job).reconnect_count, 1);

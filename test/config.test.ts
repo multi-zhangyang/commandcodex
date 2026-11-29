@@ -122,6 +122,9 @@ test("workspace-write and shared state-home configuration are explicit", () => {
 test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () => {
   const defaults = loadConfig({});
   assert.equal(defaults.executorCharter, DEFAULT_EXECUTOR_CHARTER);
+  assert.match(defaults.executorCharter!, /architect's specified paths and plan/);
+  assert.match(defaults.executorCharter!, /allowed_paths, including gitignored files/);
+  assert.match(defaults.executorCharter!, /Stop once requested edits and specified verification commands pass/);
   assert.equal(defaults.maxBriefChars, 3000);
   assert.equal(defaults.maxWaitSeconds, 55);
 
@@ -146,4 +149,19 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   });
   assert.equal(clamped.maxWaitSeconds, 300);
   assert.equal(clamped.maxBriefChars, 500);
+});
+
+test("execution and idle timeout configuration accepts zero and bounds valid integers", () => {
+  for (const [envName, field, fallback] of [
+    ["COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS", "defaultTimeoutSeconds", 3600],
+    ["COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS", "defaultIdleTimeoutSeconds", 0],
+  ] as const) {
+    assert.equal(loadConfig({})[field], fallback);
+    for (const raw of ["", " ", "invalid", "12s", "-1", "1.5", "Infinity"]) {
+      assert.equal(loadConfig({ [envName]: raw })[field], fallback, raw);
+    }
+    for (const [raw, expected] of [["0", 0], ["1", 10], ["9", 10], ["10", 10], ["600", 600], ["86400", 86400], ["86401", 86400]] as const) {
+      assert.equal(loadConfig({ [envName]: raw })[field], expected, raw);
+    }
+  }
 });

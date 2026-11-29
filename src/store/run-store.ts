@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { ConversationUsageStats, HistoryRow, InspectSection, JobBrief, JobMeta } from "../types.js";
+import type { ConversationUsageStats, HistoryRow, InspectSection, JobBrief, JobMeta, TokenUsage } from "../types.js";
 import { withFileLock } from "./file-lock.js";
 
 export interface RunQuery {
@@ -21,34 +21,40 @@ export function aggregateConversationUsage(metas: JobMeta[]): ConversationUsageS
   }
   const total: ConversationUsageStats = { total_input_tokens: 0, total_cached_input_tokens: 0,
     total_output_tokens: 0, cache_hit_rate: null, jobs_with_usage: 0, jobs_missing_usage: 0, by_session: {} };
-  const groups = new Map<string, ConversationUsageStats["by_session"][string]>();
+  const groups = new Map<string, JobMeta[]>();
+  const sessionTotals = new Map<string, ConversationUsageStats["by_session"][string]>();
   const valid = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const validUsage = (usage: TokenUsage | undefined): usage is TokenUsage =>
+    Boolean(usage && [usage.input_tokens, usage.cached_input_tokens, usage.output_tokens].some(valid));
   const add = (a: number, b: number) => Math.min(Number.MAX_SAFE_INTEGER, a + b);
   for (const meta of unique.values()) {
     const id = meta.session_id ?? "(unknown)";
-    const group = groups.get(id) ?? { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, cache_hit_rate: null, jobs: 0 };
-    group.jobs++;
+    const group = groups.get(id) ?? [];
+    group.push(meta);
     groups.set(id, group);
-    const usage = meta.usage;
-    if (!usage || ![usage.input_tokens, usage.cached_input_tokens, usage.output_tokens].some(valid)) {
-      total.jobs_missing_usage++;
-      continue;
+    if (validUsage(meta.session_usage ?? meta.turn_usage ?? meta.usage)) total.jobs_with_usage++;
+    else total.jobs_missing_usage++;
+  }
+  for (const [id, metas] of groups) {
+    const latest = metas.filter((meta) => validUsage(meta.session_usage)).sort((a, b) =>
+      b.created_at.localeCompare(a.created_at) || (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0) ||
+      b.job_id.localeCompare(a.job_id))[0];
+    const usages = latest ? [latest.session_usage!] : metas.map((meta) => meta.turn_usage ?? meta.usage).filter(validUsage);
+    const group = { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0,
+      cache_hit_rate: null as number | null, jobs: metas.length };
+    for (const usage of usages) {
+      group.input_tokens = add(group.input_tokens, valid(usage.input_tokens) ? usage.input_tokens : 0);
+      group.cached_input_tokens = add(group.cached_input_tokens, valid(usage.cached_input_tokens) ? usage.cached_input_tokens : 0);
+      group.output_tokens = add(group.output_tokens, valid(usage.output_tokens) ? usage.output_tokens : 0);
     }
-    total.jobs_with_usage++;
-    const input = valid(usage.input_tokens) ? usage.input_tokens : 0;
-    const cached = valid(usage.cached_input_tokens) ? usage.cached_input_tokens : 0;
-    const output = valid(usage.output_tokens) ? usage.output_tokens : 0;
-    total.total_input_tokens = add(total.total_input_tokens, input);
-    total.total_cached_input_tokens = add(total.total_cached_input_tokens, cached);
-    total.total_output_tokens = add(total.total_output_tokens, output);
-    group.input_tokens = add(group.input_tokens, input);
-    group.cached_input_tokens = add(group.cached_input_tokens, cached);
-    group.output_tokens = add(group.output_tokens, output);
     group.cache_hit_rate = group.input_tokens > 0 ? group.cached_input_tokens / group.input_tokens : null;
-    groups.set(id, group);
+    sessionTotals.set(id, group);
+    total.total_input_tokens = add(total.total_input_tokens, group.input_tokens);
+    total.total_cached_input_tokens = add(total.total_cached_input_tokens, group.cached_input_tokens);
+    total.total_output_tokens = add(total.total_output_tokens, group.output_tokens);
   }
   total.cache_hit_rate = total.total_input_tokens > 0 ? total.total_cached_input_tokens / total.total_input_tokens : null;
-  total.by_session = Object.fromEntries(groups);
+  total.by_session = Object.fromEntries(sessionTotals);
   return total;
 }
 
@@ -57,15 +63,20 @@ export function historyRow(meta: JobMeta, brief?: JobBrief): HistoryRow {
     conversation_id: meta.conversation_id, session_id: meta.session_id, turn_number: meta.turn_number,
     timeline_sequence: meta.timeline_sequence, created_at: meta.created_at, duration_ms: meta.duration_ms,
     permission_mode: meta.permission_mode, reasoning_effort: meta.reasoning_effort, usage: meta.usage,
+    turn_usage: meta.turn_usage, session_usage: meta.session_usage,
     review_verdict: meta.review_result?.verdict, has_turn_diff: meta.has_turn_diff, has_reasoning: meta.has_reasoning,
     last_message_preview: brief?.last_message?.replace(/\s+/g, " ").slice(0, 240) || undefined };
 }
 
 /** Recent request costs and cache use, not an estimate of context window occupancy. */
 export function computeRecentTrend(metas: JobMeta[]) {
-  const recent = metas.filter((m) => (m.status === "completed" || m.status === "failed") &&
+  const recent = metas.map((meta) => ({ ...meta,
+    usage: meta.session_usage ? meta.turn_usage : (meta.turn_usage ?? meta.usage),
+    turn_usage: undefined, session_usage: undefined,
+  })).filter((m) => (m.status === "completed" || m.status === "failed") &&
     m.usage && Number.isFinite(m.duration_ms))
-    .sort((a, b) => b.created_at.localeCompare(a.created_at) || (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0)).slice(0, 5);
+    .sort((a, b) => b.created_at.localeCompare(a.created_at) || (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0) ||
+      b.job_id.localeCompare(a.job_id)).slice(0, 5);
   const usage = recent[0]?.usage;
   const totals = aggregateConversationUsage(recent);
   return {

@@ -107,6 +107,7 @@ export type ParsedEventKind =
 export interface ParsedEvent {
   kind: ParsedEventKind;
   timestamp: string;
+  itemId?: string;
   sessionId?: string;
   usage?: TokenUsage;
   text?: string;
@@ -125,6 +126,8 @@ export interface GitEvidence {
   turn_diff_stat?: string;
   /** Net file changes between the pre-turn and post-turn workspace snapshots. */
   turn_changed_files?: string[];
+  removed_untracked_files?: string[];
+  edited_ignored_files?: string[];
   unexpected_changed_files?: string[];
   turn_baseline_ref?: string;
   diff_stat?: string;
@@ -139,6 +142,9 @@ export interface SessionBinding {
   turn_count: number;
   last_job_id: string;
   latest_job_id?: string;
+  last_session_turn_job_id?: string;
+  last_session_usage?: TokenUsage;
+  last_session_usage_job_id?: string;
   last_permission_mode?: PermissionMode;
   last_git_fingerprint?: string;
   last_git_files?: string[];
@@ -149,6 +155,7 @@ export interface SessionBinding {
 export interface JobMeta extends TurnEvidence {
   workspace_root?: string;
   timeout_seconds?: number;
+  idle_timeout_seconds?: number;
   job_id: string;
   worker: string;
   kind: JobKind;
@@ -171,6 +178,8 @@ export interface JobMeta extends TurnEvidence {
   signal?: string | null;
   error?: string;
   usage?: TokenUsage;
+  turn_usage?: TokenUsage;
+  session_usage?: TokenUsage;
   pid?: number;
   pgid?: number;
   owner_pid?: number;
@@ -190,6 +199,7 @@ export interface JobBrief extends TurnEvidence {
   timeline_sequence?: number;
   last_activity_at?: string;
   idle_seconds?: number;
+  idle_timeout_seconds?: number;
   current_activity?: string;
   conversation_id?: string;
   session_id?: string;
@@ -199,6 +209,8 @@ export interface JobBrief extends TurnEvidence {
   duration_ms: number;
   exit_code?: number | null;
   usage?: TokenUsage;
+  turn_usage?: TokenUsage;
+  session_usage?: TokenUsage;
   git_evidence?: GitEvidence;
   commands_run?: string[];
   recent_activity?: string[];
@@ -228,6 +240,8 @@ export interface HistoryRow {
   permission_mode: PermissionMode;
   reasoning_effort?: ReasoningEffort;
   usage?: TokenUsage;
+  turn_usage?: TokenUsage;
+  session_usage?: TokenUsage;
   review_verdict?: ReviewVerdict;
   has_turn_diff?: boolean;
   has_reasoning?: boolean;
@@ -280,6 +294,7 @@ export interface DriverHealth {
 export interface DriverCapabilities {
   resume: boolean;
   readOnly: boolean;
+  usageMode?: "cumulative" | "turn";
 }
 
 export interface WorkerDriver {
@@ -306,6 +321,7 @@ export interface AppConfig {
   defaultWaitSeconds: number;
   maxWaitSeconds: number;
   defaultTimeoutSeconds: number;
+  defaultIdleTimeoutSeconds: number;
   defaultModel?: string;
   maxBriefChars?: number;
   executorCharter?: string;

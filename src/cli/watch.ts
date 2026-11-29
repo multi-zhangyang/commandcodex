@@ -118,8 +118,8 @@ export async function runWatch(
   }
   conversationId ??= initial?.conversation_id;
   let cachedConversation = conversationId;
-  let historicalUsage = aggregateConversationUsage(initialRuns.filter((meta) =>
-    meta.conversation_id === conversationId && meta.status !== "running"));
+  let historicalMetas = initialRuns.filter((meta) =>
+    meta.conversation_id === conversationId && meta.status !== "running");
   let lastRunEntries: string | undefined;
   const seen = new Set<string>();
   if (initial) {
@@ -223,16 +223,11 @@ export async function runWatch(
           current.meta = store.getMeta(current.meta.job_id) ?? current.meta;
           const terminal = isTerminalStatus(current.meta.status);
           if (terminal || cachedConversation !== conversationId) {
-            historicalUsage = aggregateConversationUsage(store.queryRuns({ conversationId, limit: Infinity })
-              .filter((meta) => meta.status !== "running"));
+            historicalMetas = store.queryRuns({ conversationId, limit: Infinity })
+              .filter((meta) => meta.status !== "running");
             cachedConversation = conversationId;
           }
-          const live = aggregateConversationUsage(terminal ? [] : [current.meta]);
-          const input = historicalUsage.total_input_tokens + live.total_input_tokens;
-          const cached = historicalUsage.total_cached_input_tokens + live.total_cached_input_tokens;
-          const totals = { ...historicalUsage, total_input_tokens: input, total_cached_input_tokens: cached,
-            total_output_tokens: historicalUsage.total_output_tokens + live.total_output_tokens,
-            cache_hit_rate: input > 0 ? cached / input : null };
+          const totals = aggregateConversationUsage([...historicalMetas, current.meta]);
           const hud = formatWatchHud(current.meta, totals);
           if (hud !== current.hud) { current.hud = hud; log(color(ANSI.cyan, hud, useColor)); }
           if (terminal) {
@@ -423,9 +418,11 @@ function printWatchFooter(meta: JobMeta, useColor: boolean, registry: DriverRegi
       useColor,
     ),
   );
-  if (meta.usage) {
-    const input = meta.usage.input_tokens ?? 0;
-    console.log(`Turn cache: ${input > 0 ? `${((meta.usage.cached_input_tokens ?? 0) / input * 100).toFixed(1)}%` : "--"}`);
+  const turnUsage = meta.turn_usage ?? (meta.session_usage ? undefined : meta.usage);
+  const usage = turnUsage ?? meta.session_usage;
+  if (usage) {
+    const input = usage.input_tokens ?? 0;
+    console.log(`${turnUsage ? "Turn" : "Session"} cache: ${input > 0 ? `${((usage.cached_input_tokens ?? 0) / input * 100).toFixed(1)}%` : "--"}`);
   }
   if (summary?.git_evidence?.turn_diff_stat) console.log(`[turn diff]\n${summary.git_evidence.turn_diff_stat}`);
   if (meta.session_id) {

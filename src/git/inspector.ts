@@ -87,6 +87,7 @@ export interface WorkspaceSnapshot {
   baseline?: string;
   status?: string;
   untracked: Record<string, string>;
+  untrackedPaths: string[];
   error?: string;
 }
 
@@ -122,7 +123,7 @@ async function statSignature(root: string, file: string): Promise<string> {
 /** Collect Git-native workspace state without reading or hashing full-repo file contents. */
 export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSnapshot> {
   const { root, error } = await probe(cwd);
-  const snapshot: WorkspaceSnapshot = { is_git_repo: Boolean(root), root, untracked: Object.create(null), error };
+  const snapshot: WorkspaceSnapshot = { is_git_repo: Boolean(root), root, untracked: Object.create(null), untrackedPaths: [], error };
   if (!root) return snapshot;
   const [status, head] = await Promise.all([
     runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
@@ -140,6 +141,7 @@ export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSn
   }
 
   if (status.ok) {
+    snapshot.untrackedPaths = snapshotStatPaths(status.stdout, true);
     const paths = snapshotStatPaths(status.stdout, Boolean(snapshot.head));
     for (let i = 0; i < paths.length; i += 16) {
       await Promise.all(paths.slice(i, i + 16).map(async (file) => {
@@ -171,6 +173,79 @@ export async function collectTurnChangedFiles(
     }
   }
   return [...changed].sort();
+}
+
+export async function collectRemovedUntrackedFiles(
+  before: WorkspaceSnapshot,
+  after: WorkspaceSnapshot,
+  turnChangedFiles: string[],
+): Promise<string[]> {
+  if (!before.root || before.root !== after.root) return [];
+  const prior = new Set(before.untrackedPaths);
+  const remaining = new Set([...after.untrackedPaths, ...parseStatusFiles(after.status ?? "")]);
+  const removed: string[] = [];
+  for (const file of turnChangedFiles) {
+    if (!prior.has(file) || remaining.has(file)) continue;
+    try { await fs.promises.lstat(path.join(before.root, file)); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      removed.push(file);
+    }
+  }
+  return removed.sort();
+}
+
+export async function collectTouchedIgnoredFiles(
+  repoRoot: string,
+  jobCwd: string,
+  filesTouched: string[],
+): Promise<{ ignored: string[]; outsideRepo: string[]; error?: string }> {
+  const root = path.resolve(repoRoot), candidates = new Set<string>(), outsideRepo = new Set<string>();
+  const outside = (relative: string) => !relative || relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+  try {
+    for (const file of filesTouched) {
+      let absolute = path.resolve(jobCwd, file);
+      let relative = path.relative(root, absolute);
+      if (!file || outside(relative)) { outsideRepo.add(absolute); continue; }
+      for (let parent = path.dirname(absolute); parent !== root; parent = path.dirname(parent)) {
+        try {
+          if ((await fs.promises.lstat(parent)).isSymbolicLink()) {
+            let target: string;
+            try { target = await fs.promises.realpath(parent); }
+            catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+              relative = "";
+              break;
+            }
+            absolute = path.resolve(target, path.relative(parent, absolute));
+            relative = path.relative(root, absolute);
+            break;
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        }
+      }
+      if (outside(relative)) outsideRepo.add(absolute);
+      else candidates.add(relative.replaceAll(path.sep, "/"));
+    }
+  } catch (err) {
+    return { ignored: [], outsideRepo: [...outsideRepo].sort(), error: err instanceof Error ? err.message : String(err) };
+  }
+  if (!candidates.size) return { ignored: [], outsideRepo: [...outsideRepo].sort() };
+  return new Promise((resolve) => {
+    const child = execFile("git", ["check-ignore", "-z", "--stdin"], {
+      cwd: root, timeout: 5000, maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    }, (err, stdout, stderr) => {
+      resolve({
+        ignored: err ? [] : stdout.split("\0").filter(Boolean).sort(),
+        outsideRepo: [...outsideRepo].sort(),
+        error: err && err.code !== 1 ? `git check-ignore: ${stderr.trim() || err.message}` : undefined,
+      });
+    });
+    child.stdin!.on("error", (err: Error) => resolve({ ignored: [], outsideRepo: [...outsideRepo].sort(), error: err.message }));
+    child.stdin!.end([...candidates].join("\0") + "\0");
+  });
 }
 
 export async function collectGitEvidence(cwd: string): Promise<GitEvidence> {
@@ -227,7 +302,10 @@ export async function collectTurnDiffStat(
   for (const file of files) {
     if (tracked.has(file)) continue;
     if (Object.hasOwn(beforeUntracked, file)) {
-      parts.push(` (modified pre-existing untracked: ${file})`);
+      let removed = false;
+      try { await fs.promises.lstat(path.join(root, file)); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; removed = true; }
+      parts.push(` (${removed ? "removed" : "modified"} pre-existing untracked: ${file})`);
       continue;
     }
     try {
@@ -437,7 +515,10 @@ export async function collectTurnPatch(
     if (trackedSet.has(file)) continue;
     if (remaining <= 0) { truncated = true; break; }
     if (Object.hasOwn(beforeUntracked, file)) {
-      const note = Buffer.from(`# skipped pre-existing untracked file (no saved preimage): ${file}\n`);
+      let removed = false;
+      try { await fs.promises.lstat(path.join(root, file)); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; removed = true; }
+      const note = Buffer.from(`# ${removed ? "removed" : "skipped"} pre-existing untracked file (no saved preimage): ${file}\n`);
       parts.push(note.subarray(0, remaining));
       if (note.length > remaining) truncated = true;
       remaining = Math.max(0, remaining - note.length);

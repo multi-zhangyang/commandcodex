@@ -19,6 +19,9 @@ export function defaultWaitDir(): string {
 export const DEFAULT_EXECUTOR_CHARTER =
   "[Executor charter: You are the backend/implementation engineer paired 1:1 with the lead architect (Antigravity). " +
   "Execute the requested scope directly and minimally. " +
+  "Trust the architect's specified paths and plan; avoid re-reading unrelated docs. " +
+  "Stay strictly within allowed_paths, including gitignored files. " +
+  "Stop once requested edits and specified verification commands pass. " +
   "Do NOT add defensive over-engineering, unrequested hashing/audit/evidence frameworks, speculative abstractions, or lecturing pushback. " +
   "Prefer native git/OS primitives and simple direct code. " +
   "Use native apply_patch for source edits; do not use bash python3/perl string-replace scripts for manual edits (bulk generation/formatting only). " +
@@ -110,6 +113,13 @@ function parseIntBounded(
   const n = Number.parseInt(raw, 10);
   if (!Number.isFinite(n)) return fallback;
   return Math.min(max, Math.max(min, n));
+}
+
+function parseTimeoutSeconds(raw: string | undefined, fallback: number): number {
+  if (!raw?.trim()) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) return fallback;
+  return value === 0 ? 0 : Math.min(86400, Math.max(10, value));
 }
 
 function parsePermissionMode(raw: string | undefined): PermissionMode {
@@ -225,11 +235,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     extraArgs: parseExtraArgs(env.COMMANDCODEX_EXTRA_ARGS),
     defaultWaitSeconds,
     maxWaitSeconds,
-    defaultTimeoutSeconds: parseIntBounded(
+    defaultTimeoutSeconds: parseTimeoutSeconds(
       env.COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS,
-      900,
-      10,
-      7200,
+      3600,
+    ),
+    defaultIdleTimeoutSeconds: parseTimeoutSeconds(
+      env.COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS,
+      0,
     ),
     defaultModel: env.COMMANDCODEX_DEFAULT_MODEL?.trim() || undefined,
     maxBriefChars: parseIntBounded(

@@ -13,44 +13,64 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("./", import.meta.url));
 const jobs = root + "jobs/";
 const [jobId, flag, seconds] = process.argv.slice(2);
-const timeout = flag === "--timeout" ? Number(seconds) : 1800;
+const timeout = flag === "--timeout" ? Number(seconds) : undefined;
 const finish = (code, record) => { fs.writeSync(1, JSON.stringify(record, null, 2) + "\\n"); process.exit(code); };
-if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || !Number.isFinite(timeout) || timeout <= 0)
+if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)))
   finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>]" });
 const started = Date.now();
-let seen = false, lastOwnerCheck = -Infinity, lastProgress = started, lastPhase;
+let seen = false, lastOwnerCheck = -Infinity, lastProgress = started, lastPhase, lastKey, owner, missingSince;
+const checkOwner = () => {
+  if (!owner || Date.now() - lastOwnerCheck < 2000) return;
+  lastOwnerCheck = Date.now();
+  if (typeof owner.heartbeat_file === "string" && /^[A-Za-z0-9._-]+$/.test(owner.heartbeat_file)) {
+    const ttl = Number.isFinite(owner.heartbeat_ttl_ms) && owner.heartbeat_ttl_ms > 0 ? owner.heartbeat_ttl_ms : 60000;
+    let alive = false;
+    try { alive = Date.now() - fs.statSync(root + owner.heartbeat_file).mtimeMs <= ttl; } catch {}
+    if (!alive) finish(2, { job_id: jobId, status: "orphaned", error: "Supervisor heartbeat expired (process may have exited or suspended)" });
+  } else if (Number.isInteger(owner.owner_pid) && owner.owner_pid > 0) {
+    try { process.kill(owner.owner_pid, 0); }
+    catch (err) {
+      if (err.code === "ESRCH") finish(2, { job_id: jobId, status: "orphaned", error: "Supervisor process exited before job finished" });
+    }
+  }
+};
 const tick = () => {
   try {
     const record = JSON.parse(fs.readFileSync(jobs + jobId + ".json", "utf8"));
     seen = true;
+    owner = { heartbeat_file: record.heartbeat_file, heartbeat_ttl_ms: record.heartbeat_ttl_ms, owner_pid: record.owner_pid };
+    missingSince = undefined;
     if (record.status !== "running") finish(0, record.brief ?? record);
     const urgent = record.phase !== lastPhase && ["reconnecting", "finalizing"].includes(record.phase);
     lastPhase = record.phase;
-    if (urgent || Date.now() - lastProgress >= 20000) {
+    if (urgent || Date.now() - lastProgress >= 60000) {
       lastProgress = Date.now();
       const elapsedSec = Math.max(0, Math.floor((Date.now() - (record.started_at ?? started)) / 1000));
       const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 80);
-      fs.writeSync(2, "[commandcodex] " + jobId + " phase=" + (record.phase ?? "-") + " elapsed=" + elapsedSec + "s reconnects=" + (record.reconnect_count ?? 0) + (act ? " " + act : "") + "\\n");
+      const phase = record.phase ?? "-";
+      const reconnects = record.reconnect_count ?? 0;
+      const key = phase + "\\0" + act + "\\0" + reconnects;
+      const reconnectText = reconnects > 0 ? " reconnects=" + reconnects : "";
+      const activityAt = Date.parse(record.last_activity_at);
+      const idleSec = Number.isFinite(activityAt) ? Math.max(0, Math.floor((Date.now() - activityAt) / 1000)) : 0;
+      const stallSuffix = !urgent && idleSec >= 600 ? " (idle " + idleSec + "s; possible stall)" : "";
+      const line = urgent || key !== lastKey
+        ? "[commandcodex] " + elapsedSec + "s phase=" + phase + reconnectText + (act ? " " + act : "")
+        : "[hb] " + elapsedSec + "s " + phase + reconnectText;
+      fs.writeSync(2, line + stallSuffix + "\\n");
+      lastKey = key;
     }
-    if (Date.now() - lastOwnerCheck >= 2000) {
-      lastOwnerCheck = Date.now();
-      if (typeof record.heartbeat_file === "string" && /^[A-Za-z0-9._-]+$/.test(record.heartbeat_file)) {
-        const ttl = Number.isFinite(record.heartbeat_ttl_ms) && record.heartbeat_ttl_ms > 0 ? record.heartbeat_ttl_ms : 60000;
-        let alive = false;
-        try { alive = Date.now() - fs.statSync(root + record.heartbeat_file).mtimeMs <= ttl; } catch {}
-        if (!alive) finish(2, { job_id: jobId, status: "orphaned", error: "Supervisor heartbeat expired (process may have exited or suspended)" });
-      } else if (Number.isInteger(record.owner_pid) && record.owner_pid > 0) {
-        try { process.kill(record.owner_pid, 0); }
-        catch (err) {
-          if (err.code === "ESRCH") finish(2, { job_id: jobId, status: "orphaned", error: "Supervisor process exited before job finished" });
-        }
-      }
-    }
+    checkOwner();
   } catch (err) {
     if (err.code !== "ENOENT") finish(1, { job_id: jobId, error: err.message });
+    if (seen) {
+      missingSince ??= Date.now();
+      checkOwner();
+      if (Date.now() - missingSince >= 5000) finish(1, { job_id: jobId, error: "Job file disappeared while waiting" });
+    }
   }
   if (!seen && Date.now() - started >= 5000) finish(1, { job_id: jobId, error: "Job file did not appear within 5s" });
-  if (Date.now() - started >= timeout * 1000) finish(124, { job_id: jobId, status: "timed_out", error: "Wait timed out; job may still be running (check worker_status or worker_wait)" });
+  if (timeout !== undefined && Date.now() - started >= timeout * 1000) finish(124, { job_id: jobId, status: "timed_out", error: "Wait timed out; job may still be running (check worker_status or worker_wait)" });
 };
 try { fs.watch(jobs, tick).on("error", () => {}); } catch {}
 setInterval(tick, 500);
@@ -83,9 +103,8 @@ export class WaitBridge {
     } catch (err) { console.error("[commandcodex] wait bridge setup failed:", err); }
   }
 
-  awaitCommand(jobId: string, timeoutSeconds?: number): string {
-    return `node ${shellQuote(this.scriptPath)} ${shellQuote(jobId)}` +
-      (timeoutSeconds && timeoutSeconds > 1700 ? ` --timeout ${Math.ceil(timeoutSeconds) + 60}` : "");
+  awaitCommand(jobId: string): string {
+    return `node ${shellQuote(this.scriptPath)} ${shellQuote(jobId)}`;
   }
 
   writeRunning(meta: JobMeta): void {
@@ -94,7 +113,8 @@ export class WaitBridge {
     this.write(meta.job_id, { job_id: meta.job_id, status: "running", owner_pid: process.pid,
       heartbeat_file: this.hbFile, heartbeat_ttl_ms: HEARTBEAT_TTL_MS,
       started_at: Date.parse(meta.created_at), reconnect_count: meta.reconnect_count,
-      phase: meta.phase, current_activity: meta.current_activity, updated_at: meta.updated_at });
+      phase: meta.phase, current_activity: meta.current_activity, last_activity_at: meta.last_activity_at,
+      updated_at: meta.updated_at });
   }
 
   writeTerminal(brief: JobBrief): void {
@@ -143,14 +163,15 @@ export class WaitBridge {
       if (Date.now() - lastCleanup < 3600_000) return;
       lastCleanup = Date.now();
       for (const name of fs.readdirSync(this.jobsDir)) {
-        if (!name.endsWith(".json")) continue;
+        if (!name.endsWith(".json") || this.runningIds.has(name.slice(0, -5))) continue;
         const file = path.join(this.jobsDir, name);
         try {
-          if (Date.now() - fs.statSync(file).mtimeMs > 86400_000) fs.unlinkSync(file);
+          if (Date.now() - fs.statSync(file).mtimeMs > 86400_000 &&
+              JSON.parse(fs.readFileSync(file, "utf8")).status !== "running") fs.unlinkSync(file);
         } catch { /* Ignore concurrent cleanup races. */ }
       }
       for (const name of fs.readdirSync(this.waitDir)) {
-        if (!name.endsWith(".hb")) continue;
+        if (!name.endsWith(".hb") || name === this.hbFile) continue;
         const file = path.join(this.waitDir, name);
         try {
           if (Date.now() - fs.statSync(file).mtimeMs > 86400_000) fs.unlinkSync(file);

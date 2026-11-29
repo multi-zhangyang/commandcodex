@@ -64,6 +64,7 @@ function makeConfig(mockBin: string, runsDir: string, bindingsFile: string): App
     defaultWaitSeconds: 5,
     maxWaitSeconds: 55,
     defaultTimeoutSeconds: 30,
+    defaultIdleTimeoutSeconds: 0,
   };
 }
 

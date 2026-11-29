@@ -13,6 +13,13 @@ const bindingSchema = z.object({
   turn_count: z.number().int().nonnegative(),
   last_job_id: z.string(),
   latest_job_id: z.string().optional(),
+  last_session_turn_job_id: z.string().optional(),
+  last_session_usage: z.object({
+    input_tokens: z.number().optional(),
+    cached_input_tokens: z.number().optional(),
+    output_tokens: z.number().optional(),
+  }).optional(),
+  last_session_usage_job_id: z.string().optional(),
   last_permission_mode: z.enum(["inherit", "read-only", "workspace-write", "bypass"]).optional(),
   last_git_fingerprint: z.string().optional(),
   last_git_files: z.array(z.string()).optional(),

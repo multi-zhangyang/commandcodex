@@ -237,7 +237,7 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
  */
 export class CodexExecDriver implements WorkerDriver {
   readonly name = "codex";
-  readonly capabilities: DriverCapabilities = { resume: true, readOnly: true };
+  readonly capabilities: DriverCapabilities = { resume: true, readOnly: true, usageMode: "cumulative" };
 
   constructor(private readonly codexBin: string) {}
 

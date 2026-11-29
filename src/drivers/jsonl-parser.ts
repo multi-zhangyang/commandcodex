@@ -17,7 +17,6 @@ export interface JsonlSnapshot {
 }
 
 const MAX_COMMANDS = 30;
-const MAX_FILES = 100;
 const MAX_ACTIVITY = 25;
 const MAX_RAW_TAIL = 40;
 const MAX_ERRORS = 20;
@@ -112,7 +111,7 @@ export class JsonlStreamParser {
   private usage?: TokenUsage;
   private lastAgentMessage?: string;
   private readonly commandsRun: string[] = [];
-  private readonly filesTouched: string[] = [];
+  private readonly filesTouched = new Set<string>();
   private readonly recentActivity: string[] = [];
   private readonly rawTailLines: string[] = [];
   private readonly errors: string[] = [];
@@ -319,6 +318,7 @@ export class JsonlStreamParser {
       return {
         kind: "command",
         timestamp,
+        itemId: asString(item.id),
         command,
         exitCode,
         status,
@@ -343,8 +343,8 @@ export class JsonlStreamParser {
       const singlePath = asString(item.path) ?? asString(item.file);
       if (singlePath) files.push(singlePath);
 
-      for (const f of files) {
-        pushUniqueBounded(this.filesTouched, f, MAX_FILES);
+      if (eventType !== "item.started" && !/^(in_progress|failed|cancelled)$/i.test(status)) {
+        for (const f of files) this.filesTouched.add(f);
       }
       if (files.length > 0) {
         pushBounded(
@@ -353,7 +353,7 @@ export class JsonlStreamParser {
           MAX_ACTIVITY,
         );
       }
-      return { kind: "file_change", timestamp, files, status, raw: obj };
+      return { kind: "file_change", timestamp, itemId: asString(item.id), files, status, raw: obj };
     }
 
     if (itemType === "error") {

@@ -25,5 +25,6 @@ export function activityFields(meta: JobMeta, now = Date.now()) {
     last_activity_at: meta.last_activity_at,
     current_activity: clipActivity(meta.current_activity),
     idle_seconds: meta.status === "running" ? Math.max(0, (now - last) / 1000) : undefined,
+    idle_timeout_seconds: (meta.idle_timeout_seconds ?? 0) > 0 ? meta.idle_timeout_seconds : undefined,
   };
 }

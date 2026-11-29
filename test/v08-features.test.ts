@@ -101,14 +101,13 @@ test("turn patch skips pre-existing untracked files and reverse apply preserves 
   assert.ok(Buffer.byteLength(short) <= 35);
 });
 
-test("wait script limits stderr to important phases, keeps stdout pure, forwards long deadlines", async (t) => {
+test("wait script limits stderr to important phases, keeps stdout pure, and leaves waiting unlimited", async (t) => {
   const f = fixture(t);
   const bridge = new WaitBridge(f.config.waitDir);
   t.after(() => bridge.close());
   const running = meta(f.cwd, "progress", { phase: "thinking", current_activity: "thinking", reconnect_count: 2 });
   bridge.writeRunning(running);
-  assert.ok(bridge.awaitCommand("progress", 1800.1).endsWith(" --timeout 1861"));
-  assert.ok(!bridge.awaitCommand("progress", 1700).includes("--timeout"));
+  assert.ok(!bridge.awaitCommand("progress").includes("--timeout"));
   const record = JSON.parse(fs.readFileSync(path.join(f.config.waitDir!, "jobs", "progress.json"), "utf8"));
   assert.equal(record.started_at, Date.parse(running.created_at));
   assert.equal(record.heartbeat_ttl_ms, 60000);
@@ -135,9 +134,9 @@ test("wait script limits stderr to important phases, keeps stdout pure, forwards
   bridge.writeTerminal({ ...running, status: "completed", duration_ms: 20, watch_command: "watch", artifacts_dir: f.dir, last_message: "done" });
   assert.equal((await closed)[0], 0);
   assert.equal(JSON.parse(stdout).last_message, "done");
-  assert.ok(stderr.split("\n").filter(Boolean).every((line) => line.startsWith("[commandcodex] progress phase=")));
+  assert.ok(stderr.split("\n").filter(Boolean).every((line) => /^\[commandcodex\] \d+s phase=/.test(line)));
   const job = await f.manager.send({ cwd: f.cwd, message: "long", timeoutSeconds: 3600 });
-  assert.ok(job.await_command!.endsWith(" --timeout 3660"));
+  assert.ok(!job.await_command!.includes("--timeout"));
   await f.finish(job);
 });
 
@@ -253,12 +252,12 @@ test("doctor reports wait directory and installed plugin versions without requir
   const f = fixture(t);
   t.mock.method(os, "homedir", () => f.dir);
   const plugin = path.join(f.dir, ".gemini", "config", "plugins", "commandcodex"); fs.mkdirSync(plugin, { recursive: true });
-  fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"1.0.0"}'); fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
+  fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"1.1.0"}'); fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
   let report: Record<string, unknown> = {};
   t.mock.method(console, "log", (line: string) => { report = JSON.parse(line); });
   assert.equal(await runDoctor(f.config, f.registry), 0);
   assert.equal(report.wait_dir, f.config.waitDir); assert.equal(report.wait_dir_writable, true);
-  assert.equal(report.repo_version, "1.0.0"); assert.equal(report.plugin_version_match, true);
+  assert.equal(report.repo_version, "1.1.0"); assert.equal(report.plugin_version_match, true);
   assert.equal(report.plugin_installed, true); assert.equal(report.hooks_file_exists, true); assert.equal(typeof report.agy_ok, "boolean");
   fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"old"}');
   const blocked = path.join(f.dir, "blocked"); fs.writeFileSync(blocked, "file");
@@ -283,7 +282,8 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
 `, { mode: 0o755 });
   const env = { ...process.env, PATH: `${bin}${path.delimiter}${process.env.PATH}`, NODE_OPTIONS: `--import=${preload}`, CC_TEST_HOME: f.dir,
     COMMANDCODEX_PERMISSION_MODE: "workspace-write", COMMANDCODEX_EXTRA_ARGS: "[]", COMMANDCODEX_WORKSPACE_NETWORK: "true", COMMANDCODEX_WAIT_DIR: f.config.waitDir!,
-    COMMANDCODEX_HOME: f.dir, COMMANDCODEX_DEFAULT_WAIT_SECONDS: "3", COMMANDCODEX_MAX_WAIT_SECONDS: "100" };
+    COMMANDCODEX_HOME: f.dir, COMMANDCODEX_DEFAULT_WAIT_SECONDS: "3", COMMANDCODEX_MAX_WAIT_SECONDS: "100",
+    COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS: "0", COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS: "600" };
   await assert.rejects(exec(process.execPath, ["scripts/install-agy.mjs"], { env: { ...env, CC_VALIDATE_FAIL: "1" } }));
   assert.equal(fs.readlinkSync(link), "/old/commandcodex"); assert.equal(fs.existsSync(installed), false);
   fs.unlinkSync(calls);
@@ -293,7 +293,7 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
   assert.ok(stages.every((stage) => stage.link === "/old/commandcodex"));
   assert.equal(fs.readlinkSync(link), path.resolve("dist/index.js"));
   const saved = JSON.parse(fs.readFileSync(installed, "utf8")).mcpServers.commandcodex.env;
-  for (const name of ["COMMANDCODEX_PERMISSION_MODE", "COMMANDCODEX_EXTRA_ARGS", "COMMANDCODEX_WORKSPACE_NETWORK", "COMMANDCODEX_WAIT_DIR", "COMMANDCODEX_HOME", "COMMANDCODEX_DEFAULT_WAIT_SECONDS", "COMMANDCODEX_MAX_WAIT_SECONDS"]) {
+  for (const name of ["COMMANDCODEX_PERMISSION_MODE", "COMMANDCODEX_EXTRA_ARGS", "COMMANDCODEX_WORKSPACE_NETWORK", "COMMANDCODEX_WAIT_DIR", "COMMANDCODEX_HOME", "COMMANDCODEX_DEFAULT_WAIT_SECONDS", "COMMANDCODEX_MAX_WAIT_SECONDS", "COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS", "COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS"]) {
     assert.equal(saved[name], env[name as keyof typeof env]);
   }
 });

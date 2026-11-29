@@ -55,7 +55,7 @@ test("POSIX wait directory uses shared /tmp regardless of os.tmpdir", (t) => {
   assert.equal(loadConfig({}).waitDir, defaultWaitDir());
 });
 
-test("wait stderr is quiet for command flips, periodic after 20s, immediate for urgent phases", async (t) => {
+test("wait stderr is quiet for command flips, periodic after 60s, immediate for urgent phases", async (t) => {
   const f = fixture(t), bridge = new WaitBridge(f.config.waitDir);
   t.after(() => bridge.close());
   const base = runningMeta(f.cwd, { phase: "executing", current_activity: "first command" });
@@ -63,7 +63,12 @@ test("wait stderr is quiet for command flips, periodic after 20s, immediate for 
   const clockFile = path.join(f.dir, "clock");
   fs.writeFileSync(clockFile, "0");
   const preload = path.join(f.dir, "clock.mjs");
-  fs.writeFileSync(preload, `import fs from "node:fs"; const now = Date.now; Date.now = () => now() + Number(fs.readFileSync(process.env.CC_CLOCK, "utf8"));`);
+  fs.writeFileSync(preload, `import fs from "node:fs";
+const now = Date.now, stat = fs.statSync;
+const offset = () => Number(fs.readFileSync(process.env.CC_CLOCK, "utf8"));
+Date.now = () => now() + offset();
+fs.statSync = (...args) => { const result = stat(...args); if (String(args[0]).endsWith(".hb")) result.mtimeMs += offset(); return result; };
+`);
   const child = spawn(process.execPath, ["--import", preload, path.join(f.config.waitDir!, "wait.mjs"), "wait"],
     { env: { ...process.env, CC_CLOCK: clockFile }, stdio: ["ignore", "pipe", "pipe"] });
   t.after(() => child.kill());
@@ -78,10 +83,11 @@ test("wait stderr is quiet for command flips, periodic after 20s, immediate for 
   await delay(100);
   for (let i = 0; i < 6; i++) { bridge.writeRunning({ ...base, phase: i % 2 ? undefined : "executing", current_activity: `command-${i}` }); await delay(20); }
   assert.equal(stderr, ""); assert.equal(stdout, "");
-  fs.writeFileSync(clockFile, "21000");
+  fs.writeFileSync(clockFile, "61000");
   bridge.writeRunning({ ...base, current_activity: "x".repeat(120) });
   await until(1);
-  assert.equal(lines()[0].split("reconnects=0 ")[1], "x".repeat(80));
+  assert.match(lines()[0], new RegExp("phase=executing " + "x".repeat(80) + "$"));
+  assert.doesNotMatch(lines()[0], /reconnects=0/);
   bridge.writeRunning({ ...base, phase: "reconnecting", current_activity: "network retry" });
   await until(2); assert.match(lines()[1], /phase=reconnecting/);
   bridge.writeRunning({ ...base, phase: "reconnecting", current_activity: "another retry" });
