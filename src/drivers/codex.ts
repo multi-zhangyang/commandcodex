@@ -200,6 +200,15 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
     args.push("-m", req.model);
   }
 
+  if (req.images?.length) {
+    for (const img of req.images) {
+      if (img.includes("\0") || img.includes(",")) {
+        throw new Error(`Invalid image path "${img}": must not contain null bytes or commas`);
+      }
+      args.push(`--image=${img}`);
+    }
+  }
+
   // Place extraArgs before permissionArgs so explicit permissionMode takes final precedence.
   if (req.extraArgs.length > 0) {
     args.push(...req.extraArgs);
@@ -237,12 +246,19 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
  */
 export class CodexExecDriver implements WorkerDriver {
   readonly name = "codex";
-  readonly capabilities: DriverCapabilities = { resume: true, readOnly: true, usageMode: "cumulative" };
+  readonly capabilities: DriverCapabilities = { resume: true, readOnly: true, images: true, usageMode: "cumulative" };
 
   constructor(private readonly codexBin: string) {}
 
   sanitizeReadOnlyArgs(args: string[]): string[] {
     return filterReadOnlySafeArgs(args);
+  }
+
+  validateRequest(req: WorkerRunRequest): void {
+    const args = buildCodexArgs(req);
+    if (req.cwd.includes("\0") || args.some((arg) => arg.includes("\0"))) {
+      throw new Error("Worker arguments and cwd must not contain null bytes");
+    }
   }
 
   start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle {

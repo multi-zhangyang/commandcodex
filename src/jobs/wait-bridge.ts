@@ -117,6 +117,19 @@ export class WaitBridge {
       updated_at: meta.updated_at });
   }
 
+  /** Pre-seed a detached runner's heartbeat and bridge record before the runner finishes booting. */
+  writeDetachedRunning(meta: JobMeta, runnerPid: number): void {
+    const hbFile = `supervisor-${runnerPid}.hb`;
+    const hbPath = path.join(this.waitDir, hbFile);
+    try { fs.writeFileSync(hbPath, `${Date.now()}\n`, { mode: 0o600 }); }
+    catch (err) { console.error("[commandcodex] detached wait bridge heartbeat seed failed:", err); }
+    this.write(meta.job_id, { job_id: meta.job_id, status: "running", owner_pid: runnerPid,
+      heartbeat_file: hbFile, heartbeat_ttl_ms: HEARTBEAT_TTL_MS,
+      started_at: Date.parse(meta.created_at), reconnect_count: meta.reconnect_count,
+      phase: meta.phase, current_activity: meta.current_activity, last_activity_at: meta.last_activity_at,
+      updated_at: meta.updated_at });
+  }
+
   writeTerminal(brief: JobBrief): void {
     this.runningIds.delete(brief.job_id);
     if (!this.runningIds.size) this.stopHeartbeat(false);

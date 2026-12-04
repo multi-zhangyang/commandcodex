@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
 import { runDiff, runDoctor, runGc, runHistory, runList, runSessions, runTakeover, runWatch } from "./cli/watch.js";
 import { createDriverRegistry } from "./drivers/registry.js";
-import { JobManager } from "./jobs/manager.js";
+import { JobManager, type DetachedRunnerSpec } from "./jobs/manager.js";
 import { runMcpStdioServer } from "./mcp/server.js";
 import { BindingStore } from "./store/binding-store.js";
 import { RunStore } from "./store/run-store.js";
@@ -54,10 +54,29 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const registry = createDriverRegistry(config);
 
+  if (cmd === "_runner") {
+    process.on("SIGHUP", () => {});
+    const jobId = args[1];
+    if (!jobId) throw new Error("_runner requires a job_id");
+    const chunks: Buffer[] = [];
+    for await (const chunk of process.stdin) {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    }
+    const spec = JSON.parse(Buffer.concat(chunks).toString("utf8")) as DetachedRunnerSpec;
+    if (spec.jobId !== jobId) throw new Error("_runner job_id mismatch");
+    const store = new RunStore(config.runsDir, config.maxLogBytes);
+    const bindingStore = new BindingStore(config.bindingsFile);
+    const jobManager = new JobManager(config, store, bindingStore, registry, { skipOrphanScan: true });
+    await jobManager.runDetachedJob(spec);
+    return;
+  }
+
   if (cmd === "mcp") {
     const store = new RunStore(config.runsDir, config.maxLogBytes);
     const bindingStore = new BindingStore(config.bindingsFile);
-    const jobManager = new JobManager(config, store, bindingStore, registry);
+    const jobManager = new JobManager(config, store, bindingStore, registry, {
+      detachedRunnerEntry: fileURLToPath(import.meta.url),
+    });
     await runMcpStdioServer(jobManager);
     return;
   }

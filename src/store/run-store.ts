@@ -147,6 +147,78 @@ export function truncateHead(text: string, maxChars: number): {
   };
 }
 
+function trimTrailingHighSurrogate(text: string): string {
+  const last = text.charCodeAt(text.length - 1);
+  return last >= 0xD800 && last <= 0xDBFF ? text.slice(0, -1) : text;
+}
+
+function findStraddlingMarkdownLinkStart(text: string, maxChars: number): number | undefined {
+  let i = 0;
+  while (i < maxChars) {
+    const openBracket = text.indexOf("[", i);
+    if (openBracket < 0 || openBracket >= maxChars) return undefined;
+    const closeBracket = text.indexOf("](", openBracket + 1);
+    if (closeBracket < 0) return undefined;
+    const label = text.slice(openBracket + 1, closeBracket);
+    if (label.includes("[") || label.includes("]") || label.includes("\n")) {
+      i = openBracket + 1;
+      continue;
+    }
+    let depth = 1;
+    let pos = closeBracket + 2;
+    while (pos < text.length && depth > 0 && text[pos] !== "\n") {
+      if (text[pos] === "(") depth += 1;
+      else if (text[pos] === ")") depth -= 1;
+      pos += 1;
+    }
+    if (depth === 0) {
+      if (openBracket > 0 && pos > maxChars) return openBracket;
+      i = pos;
+    } else {
+      i = openBracket + 1;
+    }
+  }
+  return undefined;
+}
+
+/** Prefer paragraph or line boundaries and avoid slicing inside Markdown links when truncating briefs. */
+export function truncateHeadAtBoundary(text: string, maxChars: number): {
+  content: string;
+  truncated: boolean;
+} {
+  if (text.length <= maxChars) {
+    return { content: text, truncated: false };
+  }
+  if (maxChars <= 0) {
+    return { content: "", truncated: true };
+  }
+  const head = text.slice(0, maxChars);
+  if (text[maxChars] === "\n") {
+    return { content: trimTrailingHighSurrogate(head.replace(/\r$/, "")), truncated: true };
+  }
+
+  const minKeep = Math.floor(maxChars * 0.5);
+  const paragraphMin = Math.floor(maxChars * 0.65);
+
+  const paragraphCut = head.lastIndexOf("\n\n");
+  if (paragraphCut >= paragraphMin) {
+    return { content: trimTrailingHighSurrogate(head.slice(0, paragraphCut).trimEnd()), truncated: true };
+  }
+
+  const lineCut = head.lastIndexOf("\n");
+  if (lineCut >= minKeep) {
+    return { content: trimTrailingHighSurrogate(head.slice(0, lineCut).replace(/\r$/, "")), truncated: true };
+  }
+
+  const straddlingLink = findStraddlingMarkdownLinkStart(text, maxChars);
+  if (straddlingLink !== undefined) {
+    const beforeLink = head.slice(0, straddlingLink).trimEnd();
+    if (beforeLink) return { content: trimTrailingHighSurrogate(beforeLink), truncated: true };
+  }
+
+  return { content: trimTrailingHighSurrogate(head), truncated: true };
+}
+
 /**
  * Persistent disk repository for run artifacts under `<runsDir>/<jobId>/`.
  */

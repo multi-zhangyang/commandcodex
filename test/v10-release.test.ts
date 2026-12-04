@@ -83,6 +83,8 @@ fs.statSync = (...args) => { const result = stat(...args); if (String(args[0]).e
   await delay(100);
   for (let i = 0; i < 6; i++) { bridge.writeRunning({ ...base, phase: i % 2 ? undefined : "executing", current_activity: `command-${i}` }); await delay(20); }
   assert.equal(stderr, ""); assert.equal(stdout, "");
+  bridge.writeRunning({ ...base, current_activity: "x".repeat(120) });
+  await delay(50);
   fs.writeFileSync(clockFile, "61000");
   bridge.writeRunning({ ...base, current_activity: "x".repeat(120) });
   await until(1);

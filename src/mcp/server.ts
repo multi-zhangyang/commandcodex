@@ -28,18 +28,26 @@ function errResult(err: unknown) {
   };
 }
 
-const reasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh"]).optional()
-  .describe("Optional Codex reasoning effort override; omitted to retain model/CLI defaults.");
+const reasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh", "max"]).optional()
+  .describe("Optional Codex reasoning effort override; omit by default to inherit ~/.codex/config.toml.");
 const contextPacketSchema = z.object({
   goal: z.string().optional(), decisions: z.array(z.string()).optional(), constraints: z.array(z.string()).optional(),
   files: z.array(z.string()).optional(), verify_commands: z.array(z.string()).optional(),
 }).optional().describe("Bounded context handoff injected only when creating a fresh worker session.");
 
+const imagesSchema = z
+  .array(z.string().trim().min(1))
+  .optional()
+  .describe("Optional local image file paths (e.g. Playwright screenshots or design mockups) attached to the Codex turn via --image.");
+
+const timeoutSecondsSchema = (description: string) =>
+  z.union([z.literal(0), z.number().min(10).max(86400)]).optional().describe(description);
+
 const permissionModeSchema = z
   .enum(["inherit", "read-only", "workspace-write", "bypass"])
   .optional()
   .describe(
-    "Permission preset: 'inherit' (default, respects ~/.codex/config.toml), 'read-only', 'workspace-write' (explicit writable sandbox, including after read-only resume), or 'bypass'.",
+    "Permission preset: omit or use 'inherit' (default, respects ~/.codex/config.toml such as full access), 'read-only', 'workspace-write', or 'bypass' (explicit full access).",
   );
 
 /**
@@ -49,7 +57,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "1.1.0",
+    version: "1.2.0",
   });
 
   server.tool(
@@ -61,7 +69,20 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       detail: z.enum(["compact", "full"]).optional(),
       network_access: z.boolean().optional().describe("Workspace-write network override: true enables loopback AND general network; false explicitly disables network, overriding CLI config/extra_args; omit to inherit CLI config unless COMMANDCODEX_WORKSPACE_NETWORK enables it. Filesystem writes stay restricted. Read-only rejects true. With network disabled, 127.0.0.1 listeners fail with EPERM."),
       context_packet: contextPacketSchema,
+      acceptance_criteria: z
+        .array(z.string().trim().min(1))
+        .optional()
+        .describe("Per-turn hard acceptance criteria injected on both fresh and resumed turns (e.g. 'movedF1 === 1.0')."),
+      verify_commands: z
+        .array(z.string().trim().min(1))
+        .optional()
+        .describe("Per-turn verification commands the worker must run and report exact pass/fail results for."),
+      on_failure: z
+        .enum(["report", "diagnose_and_fix"])
+        .optional()
+        .describe("Per-turn failure handling: 'report' stops speculative edits and reports concrete root-cause evidence; 'diagnose_and_fix' diagnoses root cause and iteratively fixes within allowed_paths (up to 3 focused attempts)."),
       reasoning_effort: reasoningEffortSchema,
+      images: imagesSchema,
       allowed_paths: z.array(z.string().min(1)).optional().describe("Advisory paths relative to cwd (repo-root-prefixed paths also accepted); unexpected changes are reported without reverting files."),
       message: z
         .string()
@@ -89,16 +110,12 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .max(300)
         .optional()
         .describe("Max seconds to wait (default from config, normally 45s; COMMANDCODEX_MAX_WAIT_SECONDS defaults to 55, configurable 5..300)."),
-      timeout_seconds: z
-        .number()
-        .min(0)
-        .max(86400)
-        .refine((v) => v === 0 || v >= 10, "timeout_seconds must be 0 or between 10 and 86400")
-        .optional()
-        .describe("Hard execution timeout in seconds (default 3600; 0 disables the wall-clock timeout)."),
-      idle_timeout_seconds: z.number().min(0).max(86400)
-        .refine((v) => v === 0 || v >= 10, "idle_timeout_seconds must be 0 or between 10 and 86400")
-        .optional().describe("Inactivity timeout in seconds (default 0, disabled; set e.g. 600 for automatic hang-kill)."),
+      timeout_seconds: timeoutSecondsSchema(
+        "Hard execution timeout in seconds (0 disables the wall-clock timeout; otherwise 10..86400, default 3600).",
+      ),
+      idle_timeout_seconds: timeoutSecondsSchema(
+        "Inactivity timeout in seconds (0 disables, default; otherwise 10..86400, e.g. 600 for automatic hang-kill).",
+      ),
       async: z.boolean().optional().describe("Return immediately after launch with running status and await_command (equivalent to wait_seconds=0; recommended for medium/large tasks)."),
     },
     async (args, extra) => {
@@ -107,7 +124,11 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         const brief = await jobManager.send({
           message: args.message,
           contextPacket: args.context_packet,
+          acceptanceCriteria: args.acceptance_criteria,
+          verifyCommands: args.verify_commands,
+          onFailure: args.on_failure,
           reasoningEffort: args.reasoning_effort,
+          images: args.images,
           allowedPaths: args.allowed_paths,
           onProgress: progress.onProgress,
           cwd: args.cwd,
@@ -138,6 +159,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       detail: z.enum(["compact", "full"]).optional(),
       base_ref: z.string().trim().min(1).optional().describe("Git base ref resolved to pinned commits; review includes branch changes and current dirty files."),
       reasoning_effort: reasoningEffortSchema,
+      images: imagesSchema,
       structured: z.boolean().optional().describe("Request and validate a trailing JSON review verdict (default true)."),
       cwd: z.string().min(1).describe("Target repository directory to review."),
       conversation_id: z
@@ -163,12 +185,12 @@ export function createMcpServer(jobManager: JobManager): McpServer {
       worker: z.string().optional().describe("Worker driver name (default: 'codex')."),
       model: z.string().optional().describe("Optional model override."),
       extra_args: z.array(z.string()).optional().describe("Optional pass-through CLI flags."),
-      timeout_seconds: z.number().min(0).max(86400)
-        .refine((v) => v === 0 || v >= 10, "timeout_seconds must be 0 or between 10 and 86400")
-        .optional().describe("Hard execution timeout in seconds (default 3600; 0 disables the wall-clock timeout)."),
-      idle_timeout_seconds: z.number().min(0).max(86400)
-        .refine((v) => v === 0 || v >= 10, "idle_timeout_seconds must be 0 or between 10 and 86400")
-        .optional().describe("Inactivity timeout in seconds (default 0, disabled; set e.g. 600 for automatic hang-kill)."),
+      timeout_seconds: timeoutSecondsSchema(
+        "Hard execution timeout in seconds (0 disables the wall-clock timeout; otherwise 10..86400, default 3600).",
+      ),
+      idle_timeout_seconds: timeoutSecondsSchema(
+        "Inactivity timeout in seconds (0 disables, default; otherwise 10..86400, e.g. 600 for automatic hang-kill).",
+      ),
       async: z.boolean().optional().describe("Return immediately after launch with running status and await_command (equivalent to wait_seconds=0; recommended for medium/large tasks)."),
       wait_seconds: z
         .number()
@@ -184,6 +206,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           cwd: args.cwd,
           baseRef: args.base_ref,
           reasoningEffort: args.reasoning_effort,
+          images: args.images,
           structured: args.structured,
           onProgress: progress.onProgress,
           conversationId: args.conversation_id,

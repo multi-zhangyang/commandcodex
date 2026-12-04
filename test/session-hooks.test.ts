@@ -67,3 +67,57 @@ test("SessionStart restores the pairing through the exact injectSteps contract w
   assert.ok(manifest.PreToolUse.length);
   assert.deepEqual(manifest.SessionStart, [{ type: "command", command: "node ./hooks/session-start.mjs", timeout: 5 }]);
 });
+
+test("SessionStart offers one usable wait action for running jobs and the reply path for completed jobs", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-session-live-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const waitDir = path.join(dir, "wait dir");
+  const bindingsPath = path.join(dir, "bindings.json");
+  fs.writeFileSync(bindingsPath, JSON.stringify({
+    live: {
+      conversation_id: "live", worker: "codex", session_id: "sess-live", cwd: "/repo",
+      last_job_id: "job-running", latest_job_id: "job-running", turn_count: 2,
+    },
+    done: {
+      conversation_id: "done", worker: "codex", session_id: "sess-done", cwd: "/repo",
+      last_job_id: "job-done", latest_job_id: "job-done", turn_count: 4,
+    },
+  }));
+  fs.mkdirSync(path.join(dir, "runs", "job-running"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "runs", "job-running", "meta.json"), JSON.stringify({
+    conversation_id: "live", kind: "send", status: "running", phase: "testing", current_activity: "running: pytest",
+  }));
+  fs.mkdirSync(path.join(dir, "runs", "job-done"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "runs", "job-done", "meta.json"), JSON.stringify({
+    conversation_id: "done", kind: "send", status: "completed",
+  }));
+  const replyFile = path.join(dir, "runs", "job-done", "last-message.md");
+  fs.writeFileSync(replyFile, "All 20 cases passed.");
+
+  const runningNotice = () => hook("session-start.mjs", { conversationId: "live" }, {
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: waitDir,
+  }).injectSteps[0].systemMessage.systemMessage as string;
+  const assertFallback = (notice: string) => {
+    assert.match(notice, /Resume waiting with: worker_wait\(job_id="job-running"\)/);
+    assert.doesNotMatch(notice, /await_command/);
+  };
+  assertFallback(runningNotice());
+  const waitScript = path.join(waitDir, "wait.mjs");
+  fs.mkdirSync(path.join(waitDir, "jobs"), { recursive: true });
+  fs.writeFileSync(waitScript, "");
+  assertFallback(runningNotice());
+  fs.writeFileSync(path.join(waitDir, "jobs", "job-running.json"), '{"status":"running"}');
+  const live = runningNotice();
+  assert.match(live, /Active job phase: testing \(running: pytest\)/);
+  assert.match(live, /Resume waiting with await_command: node '.*wait dir\/wait\.mjs' job-running/);
+  assert.doesNotMatch(live, /worker_wait/);
+  fs.unlinkSync(waitScript);
+  assertFallback(runningNotice());
+
+  const doneNotice = hook("session-start.mjs", { conversationId: "done" }, {
+    COMMANDCODEX_HOME: dir,
+    COMMANDCODEX_WAIT_DIR: waitDir,
+  }).injectSteps[0].systemMessage.systemMessage as string;
+  assert.ok(doneNotice.includes(`Last reply file: ${replyFile}`));
+});

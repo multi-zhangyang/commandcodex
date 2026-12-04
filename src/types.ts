@@ -1,8 +1,15 @@
 export type PermissionMode = "inherit" | "read-only" | "workspace-write" | "bypass";
 export type BindingOrigin = "conversation" | "cwd";
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type BriefDetail = "compact" | "full";
+export type OnFailurePolicy = "report" | "diagnose_and_fix";
 export type JobPhase = "preparing" | "thinking" | "editing" | "testing" | "executing" | "reconnecting" | "responding" | "finalizing";
+
+export interface TurnContract {
+  acceptance_criteria?: string[];
+  verify_commands?: string[];
+  on_failure?: OnFailurePolicy;
+}
 
 export interface ContextPacket {
   goal?: string;
@@ -146,6 +153,7 @@ export interface SessionBinding {
   last_session_usage?: TokenUsage;
   last_session_usage_job_id?: string;
   last_permission_mode?: PermissionMode;
+  last_network_access?: boolean;
   last_git_fingerprint?: string;
   last_git_files?: string[];
   created_at: string;
@@ -169,6 +177,7 @@ export interface JobMeta extends TurnEvidence {
   session_id?: string;
   parent_job_id?: string;
   turn_number: number;
+  resumed_session?: boolean;
   read_only: boolean;
   created_at: string;
   updated_at: string;
@@ -183,6 +192,7 @@ export interface JobMeta extends TurnEvidence {
   pid?: number;
   pgid?: number;
   owner_pid?: number;
+  runner_pid?: number;
   last_activity_at?: string;
   current_activity?: string;
   logs_truncated?: boolean;
@@ -214,8 +224,10 @@ export interface JobBrief extends TurnEvidence {
   git_evidence?: GitEvidence;
   commands_run?: string[];
   recent_activity?: string[];
+  stderr_tail?: string[];
   last_message?: string;
   last_message_truncated?: boolean;
+  last_message_file?: string;
   logs_truncated?: boolean;
   errors?: string[];
   error?: string;
@@ -259,6 +271,7 @@ export interface WorkerRunRequest {
   permissionMode: PermissionMode;
   networkAccess?: boolean;
   reasoningEffort?: ReasoningEffort;
+  images?: string[];
   extraArgs: string[];
   env?: NodeJS.ProcessEnv;
 }
@@ -294,6 +307,7 @@ export interface DriverHealth {
 export interface DriverCapabilities {
   resume: boolean;
   readOnly: boolean;
+  images?: boolean;
   usageMode?: "cumulative" | "turn";
 }
 
@@ -301,6 +315,7 @@ export interface WorkerDriver {
   readonly name: string;
   readonly capabilities?: DriverCapabilities;
   sanitizeReadOnlyArgs?: (args: string[]) => string[];
+  validateRequest?: (req: WorkerRunRequest) => void;
   start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle;
   checkHealth(env?: NodeJS.ProcessEnv): Promise<DriverHealth>;
   takeoverCommand(sessionId: string, cwd?: string): string;
@@ -309,6 +324,7 @@ export interface WorkerDriver {
 export interface AppConfig {
   waitDir?: string;
   defaultWorkspaceNetwork: boolean;
+  detachJobs: boolean;
   codexBin: string;
   runsDir: string;
   bindingsFile: string;

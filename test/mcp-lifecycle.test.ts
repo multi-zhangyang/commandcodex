@@ -26,7 +26,8 @@ process.stdin.on("end", () => {
   const child = spawn(process.execPath, [path.resolve("dist/index.js"), "mcp"], {
     env: { ...process.env, COMMANDCODEX_HOME: dir, COMMANDCODEX_RUNS_DIR: path.join(dir, "runs"),
       COMMANDCODEX_BINDINGS_FILE: path.join(dir, "bindings.json"), COMMANDCODEX_CODEX_BIN: worker,
-      COMMANDCODEX_WORKERS_FILE: path.join(dir, "absent.json"), COMMANDCODEX_WORKERS_JSON: "" },
+      COMMANDCODEX_WORKERS_FILE: path.join(dir, "absent.json"), COMMANDCODEX_WORKERS_JSON: "",
+      COMMANDCODEX_DETACH_JOBS: "false" },
     stdio: ["pipe", "pipe", "pipe"],
   });
   let workerPid: number | undefined;

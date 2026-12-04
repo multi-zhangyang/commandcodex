@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { ContextPacket, ReviewResult } from "../types.js";
+import type { ContextPacket, ReviewResult, TurnContract } from "../types.js";
 
 const reviewSchema = z.object({
   verdict: z.enum(["APPROVE", "REQUEST_CHANGES", "INCOMPLETE"]),
@@ -41,5 +41,36 @@ export function formatContextPacket(packet: ContextPacket, maxChars = 8000): str
   const budget = Math.max(0, Math.floor(maxChars));
   if (text.length <= budget) return text;
   const marker = "\n...(context handoff truncated)";
+  return budget <= marker.length ? text.slice(0, budget) : text.slice(0, budget - marker.length) + marker;
+}
+
+export function formatTurnContract(contract: TurnContract, maxChars?: number): string | undefined {
+  const criteria = contract.acceptance_criteria?.map((s) => s.trim()).filter(Boolean) ?? [];
+  const commands = contract.verify_commands?.map((s) => s.trim()).filter(Boolean) ?? [];
+  const onFailure = contract.on_failure;
+  if (!criteria.length && !commands.length && !onFailure) return undefined;
+
+  const lines = ["[Turn contract]"];
+  if (criteria.length) {
+    lines.push("Acceptance criteria (verify each explicitly before finishing):", ...criteria.map((c) => `- ${c}`));
+  }
+  if (commands.length) {
+    lines.push("Required verification commands (run each and report exact pass/fail output):", ...commands.map((c) => `- ${c}`));
+  }
+  if (onFailure === "diagnose_and_fix") {
+    lines.push(
+      "On failure: diagnose_and_fix — inspect core source and intermediate data, form a falsifiable root-cause hypothesis with quantitative evidence, and iteratively fix within allowed_paths (up to 3 focused attempts) until all criteria and verification commands pass or concrete blockers remain.",
+    );
+  } else if (onFailure === "report") {
+    lines.push(
+      "On failure: report — stop making speculative edits after a failure; inspect core source and intermediate data, establish a falsifiable root-cause hypothesis with concrete evidence, and report the exact cause and recommended fix to the architect.",
+    );
+  }
+  lines.push("Finish all items end-to-end in this turn without stopping halfway; lead with direct pass/fail verdicts and concrete evidence, no bureaucratic hedging.");
+  const text = lines.join("\n");
+  if (maxChars === undefined) return text;
+  const budget = Math.max(0, Math.floor(maxChars));
+  if (text.length <= budget) return text;
+  const marker = "\n...(turn contract truncated)";
   return budget <= marker.length ? text.slice(0, budget) : text.slice(0, budget - marker.length) + marker;
 }

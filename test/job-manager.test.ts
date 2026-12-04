@@ -60,6 +60,7 @@ function makeConfig(mockBin: string, runsDir: string, bindingsFile: string): App
     defaultWorker: "codex",
     defaultPermissionMode: "inherit",
     defaultWorkspaceNetwork: false,
+    detachJobs: false,
     extraArgs: [],
     defaultWaitSeconds: 5,
     maxWaitSeconds: 55,

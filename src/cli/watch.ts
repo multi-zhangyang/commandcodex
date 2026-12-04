@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { activityFields } from "../jobs/activity.js";
-import { buildAugmentedEnv, defaultWaitDir } from "../config.js";
+import { buildAugmentedEnv, defaultWaitDir, expandHome } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
@@ -480,6 +480,34 @@ export function runSessions(config: AppConfig): number {
   return 0;
 }
 
+const CODEX_CONFIG_KEYS = new Set(["sandbox_mode", "approval_policy", "model", "model_reasoning_effort"]);
+
+function inspectCodexConfig(env: NodeJS.ProcessEnv): {
+  path: string;
+  exists: boolean;
+  values: Record<string, string> | null;
+} {
+  const codexHome = expandHome(env.CODEX_HOME?.trim() || "~/.codex", os.homedir());
+  const configPath = path.join(codexHome, "config.toml");
+  if (!fs.existsSync(configPath)) {
+    return { path: configPath, exists: false, values: null };
+  }
+  const values: Record<string, string> = {};
+  try {
+    const raw = fs.readFileSync(configPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("[")) break; // Stop at the first TOML table section.
+      const match = /^([A-Za-z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
+      if (match && CODEX_CONFIG_KEYS.has(match[1])) {
+        values[match[1]] = match[2] ?? match[3] ?? "";
+      }
+    }
+  } catch { /* Best-effort read of non-secret Codex CLI defaults. */ }
+  return { path: configPath, exists: true, values };
+}
+
 /**
  * Print environment and driver diagnostics (`commandcodex doctor`).
  */
@@ -530,6 +558,7 @@ export async function runDoctor(
   const drivers = await Promise.all(
     registry.list().map((name) => registry.get(name).checkHealth(env)),
   );
+  const codexConfig = inspectCodexConfig(env);
 
   const report = {
     node: process.version,
@@ -546,6 +575,12 @@ export async function runDoctor(
     bindings_file: config.bindingsFile,
     default_worker: config.defaultWorker,
     default_permission_mode: config.defaultPermissionMode,
+    default_workspace_network: config.defaultWorkspaceNetwork,
+    detach_jobs: config.detachJobs,
+    max_brief_chars: config.maxBriefChars,
+    codex_config_path: codexConfig.path,
+    codex_config_exists: codexConfig.exists,
+    codex_config: codexConfig.values,
     extra_args: config.extraArgs,
     default_wait_seconds: config.defaultWaitSeconds,
     agy_version: agyVersion,

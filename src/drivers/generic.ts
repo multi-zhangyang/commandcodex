@@ -40,6 +40,15 @@ export class GenericExecDriver implements WorkerDriver {
     };
   }
 
+  validateRequest(req: WorkerRunRequest): void {
+    if (req.resume && !req.sessionId) {
+      throw new Error(`Worker "${this.name}" resume requires a valid sessionId`);
+    }
+    if (req.cwd.includes("\0") || req.extraArgs.some((arg) => arg.includes("\0"))) {
+      throw new Error("Worker arguments and cwd must not contain null bytes");
+    }
+  }
+
   start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle {
     if (req.resume && !req.sessionId) {
       throw new Error(`Worker "${this.name}" resume requires a valid sessionId`);

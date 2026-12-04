@@ -21,6 +21,7 @@ const bindingSchema = z.object({
   }).optional(),
   last_session_usage_job_id: z.string().optional(),
   last_permission_mode: z.enum(["inherit", "read-only", "workspace-write", "bypass"]).optional(),
+  last_network_access: z.boolean().optional(),
   last_git_fingerprint: z.string().optional(),
   last_git_files: z.array(z.string()).optional(),
   created_at: z.string().datetime(),

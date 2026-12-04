@@ -16,17 +16,23 @@ export function defaultWaitDir(): string {
   return path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "commandcodex-" + (process.getuid?.() ?? "user"));
 }
 
+export const DEFAULT_MAX_BRIEF_CHARS = 4800;
+
 export const DEFAULT_EXECUTOR_CHARTER =
   "[Executor charter: You are the backend/implementation engineer paired 1:1 with the lead architect (Antigravity). " +
-  "Execute the requested scope directly and minimally. " +
-  "Trust the architect's specified paths and plan; avoid re-reading unrelated docs. " +
+  "Execute the requested scope directly, minimally, and literally — finish ALL requested edits and verification commands end-to-end in this turn. " +
+  "Never stop halfway with status updates, TODO placeholders, or 'should I continue?' check-ins unless blocked by a real external error. " +
+  "Trust and strictly follow the architect's specified paths and plan, interfaces, shared design tokens/components, and UI specs; do not improvise layout/design or re-read unrelated docs. " +
   "Stay strictly within allowed_paths, including gitignored files. " +
   "Stop once requested edits and specified verification commands pass. " +
-  "Do NOT add defensive over-engineering, unrequested hashing/audit/evidence frameworks, speculative abstractions, or lecturing pushback. " +
+  "Do NOT add defensive over-engineering, unrequested hashing/audit/evidence frameworks, speculative abstractions, redundant try/catch, paper-trail/explanatory comments (especially in frontend JSX/TSX/CSS/HTML), or lecturing pushback. " +
   "Prefer native git/OS primitives and simple direct code. " +
   "Use native apply_patch for source edits; do not use bash python3/perl string-replace scripts for manual edits (bulk generation/formatting only). " +
   "Avoid repeatedly sed -n re-reading the same file slices. Probe local runtime/venv imports before hardcoding dependency defaults. " +
-  "Keep your final reply terse: changed files, exact verification output, and concrete blockers only.]";
+  "No hedging or shallow 'undetermined': do not hide behind evasive disclaimers ('insufficient to prove', 'cannot guarantee', 'undetermined'). When tests fail, target metrics miss, or anomalous outputs appear, inspect core source and intermediate data, form at least one falsifiable root-cause hypothesis backed by quantitative evidence, and either verify a fix within allowed_paths or report the exact fix needed. " +
+  "Sanity-check fitted parameters and scoring rules: after changing thresholds, weights, or gating logic, check for degenerate boundaries (mutually shadowing thresholds, simplex/normalization violations, empty-set division by zero, metric false positives) against at least one real or boundary case. " +
+  "Direct local binaries only: invoke local binaries directly (e.g. ./node_modules/.bin/*, local venv python) when package-manager checks fail; never copy node_modules or large directories into /tmp — report the exact blocker instead. " +
+  "Lead with the point and keep your final reply terse: clear verdict first, changed files, exact verification output, and concrete blockers only.]";
 
 export function parseExecutorCharter(raw: string | undefined): string | undefined {
   if (raw === undefined) return DEFAULT_EXECUTOR_CHARTER;
@@ -191,7 +197,8 @@ export function resolveBinary(
  */
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const homeDir = os.homedir();
-  const stateDir = expandHome(env.COMMANDCODEX_HOME?.trim() || "~/.commandcodex", homeDir);
+  const stateDir = path.resolve(expandHome(env.COMMANDCODEX_HOME?.trim() || "~/.commandcodex", homeDir));
+  const codexBin = expandHome(env.COMMANDCODEX_CODEX_BIN?.trim() || "codex", homeDir);
   const maxWaitSeconds = parseIntBounded(
     env.COMMANDCODEX_MAX_WAIT_SECONDS,
     55,
@@ -206,27 +213,28 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   );
 
   return {
-    waitDir: expandHome(env.COMMANDCODEX_WAIT_DIR?.trim() || defaultWaitDir(), homeDir),
+    waitDir: path.resolve(expandHome(env.COMMANDCODEX_WAIT_DIR?.trim() || defaultWaitDir(), homeDir)),
     defaultWorkspaceNetwork: /^(true|1)$/i.test(env.COMMANDCODEX_WORKSPACE_NETWORK?.trim() ?? ""),
-    codexBin: expandHome(env.COMMANDCODEX_CODEX_BIN?.trim() || "codex", homeDir),
-    runsDir: expandHome(
+    detachJobs: !/^(false|0|off)$/i.test(env.COMMANDCODEX_DETACH_JOBS?.trim() ?? ""),
+    codexBin: codexBin.includes(path.sep) ? path.resolve(codexBin) : codexBin,
+    runsDir: path.resolve(expandHome(
       env.COMMANDCODEX_RUNS_DIR?.trim() || path.join(stateDir, "runs"),
       homeDir,
-    ),
-    bindingsFile: expandHome(
+    )),
+    bindingsFile: path.resolve(expandHome(
       env.COMMANDCODEX_BINDINGS_FILE?.trim() || path.join(stateDir, "bindings.json"),
       homeDir,
-    ),
+    )),
     maxLogBytes: parseIntBounded(
       env.COMMANDCODEX_MAX_LOG_BYTES,
       10 * 1024 * 1024,
       4096,
       500 * 1024 * 1024,
     ),
-    workersFile: expandHome(
+    workersFile: path.resolve(expandHome(
       env.COMMANDCODEX_WORKERS_FILE?.trim() || path.join(stateDir, "workers.json"),
       homeDir,
-    ),
+    )),
     workersJson: env.COMMANDCODEX_WORKERS_JSON,
     defaultWorker: env.COMMANDCODEX_DEFAULT_WORKER?.trim() || "codex",
     defaultPermissionMode: parsePermissionMode(
@@ -246,7 +254,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     defaultModel: env.COMMANDCODEX_DEFAULT_MODEL?.trim() || undefined,
     maxBriefChars: parseIntBounded(
       env.COMMANDCODEX_MAX_BRIEF_CHARS,
-      3000,
+      DEFAULT_MAX_BRIEF_CHARS,
       500,
       20000,
     ),

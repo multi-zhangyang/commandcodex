@@ -125,7 +125,16 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   assert.match(defaults.executorCharter!, /architect's specified paths and plan/);
   assert.match(defaults.executorCharter!, /allowed_paths, including gitignored files/);
   assert.match(defaults.executorCharter!, /Stop once requested edits and specified verification commands pass/);
-  assert.equal(defaults.maxBriefChars, 3000);
+  assert.match(defaults.executorCharter!, /No hedging or shallow 'undetermined'/);
+  assert.match(defaults.executorCharter!, /Never stop halfway/);
+  assert.match(defaults.executorCharter!, /paper-trail\/explanatory comments/);
+  assert.match(defaults.executorCharter!, /Sanity-check fitted parameters/);
+  assert.match(defaults.executorCharter!, /never copy node_modules/);
+  assert.equal(defaults.maxBriefChars, 4800);
+  assert.equal(defaults.detachJobs, true);
+  assert.equal(loadConfig({ COMMANDCODEX_DETACH_JOBS: "false" }).detachJobs, false);
+  assert.equal(loadConfig({ COMMANDCODEX_DETACH_JOBS: "0" }).detachJobs, false);
+  assert.equal(loadConfig({ COMMANDCODEX_DETACH_JOBS: "off" }).detachJobs, false);
   assert.equal(defaults.maxWaitSeconds, 55);
 
   for (const offVal of ["off", "FALSE", "none", "0", "   "]) {

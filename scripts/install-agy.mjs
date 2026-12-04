@@ -66,7 +66,8 @@ function installEnv(permissionMode) {
   }
   for (const name of ["COMMANDCODEX_EXTRA_ARGS", "COMMANDCODEX_WORKSPACE_NETWORK", "COMMANDCODEX_WAIT_DIR",
     "COMMANDCODEX_HOME", "COMMANDCODEX_DEFAULT_WAIT_SECONDS", "COMMANDCODEX_MAX_WAIT_SECONDS",
-    "COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS", "COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS"]) {
+    "COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS", "COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS",
+    "COMMANDCODEX_MAX_BRIEF_CHARS", "COMMANDCODEX_DETACH_JOBS", "COMMANDCODEX_EXECUTOR_CHARTER"]) {
     if (process.env[name] !== undefined) envBlock[name] = process.env[name];
   }
   return envBlock;
@@ -98,7 +99,7 @@ function buildStagedPlugin(permissionMode) {
 function main() {
   const flags = parseFlags(process.argv.slice(2));
   if (flags.help) {
-    console.log("Usage: commandcodex install [--permission-mode inherit|read-only|workspace-write|bypass] [--mcp-only] [--skip-validate]\nInstalls the Antigravity plugin and CLI link. --mcp-only registers MCP without hooks or rules.");
+    console.log("Usage: commandcodex install [--permission-mode inherit|read-only|workspace-write|bypass] [--mcp-only] [--skip-validate]\nInstalls the Antigravity plugin and CLI link. Default permission mode is 'inherit' (respects ~/.codex/config.toml); use '--permission-mode bypass' for explicit full access. --mcp-only registers MCP without hooks or rules.");
     return;
   }
   if (repoRoot.includes(`${path.sep}_npx${path.sep}`)) {
