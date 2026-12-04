@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { resolveGitRootSync } from "../git/inspector.js";
 import { activityFields } from "../jobs/activity.js";
-import { buildAugmentedEnv, defaultWaitDir, expandHome } from "../config.js";
+import { buildAugmentedEnv, defaultWaitDir, readCodexConfigDefaults } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
@@ -334,7 +334,7 @@ export function runGc(
 
   const entries: Array<{ id: string; sortMs: number; seq: number; protected: boolean }> = [];
   for (const dirent of fs.readdirSync(config.runsDir, { withFileTypes: true })) {
-    if (!dirent.isDirectory()) continue;
+    if (!dirent.isDirectory() || dirent.name.startsWith(".")) continue;
     const id = dirent.name;
     let stat: fs.Stats;
     try { stat = fs.lstatSync(path.join(config.runsDir, id)); }
@@ -491,33 +491,25 @@ export function runSessions(config: AppConfig): number {
   return 0;
 }
 
-const CODEX_CONFIG_KEYS = new Set(["sandbox_mode", "approval_policy", "model", "model_reasoning_effort"]);
-
-function inspectCodexConfig(env: NodeJS.ProcessEnv): {
-  path: string;
-  exists: boolean;
-  values: Record<string, string> | null;
-} {
-  const codexHome = expandHome(env.CODEX_HOME?.trim() || "~/.codex", os.homedir());
-  const configPath = path.join(codexHome, "config.toml");
-  if (!fs.existsSync(configPath)) {
-    return { path: configPath, exists: false, values: null };
-  }
-  const values: Record<string, string> = {};
-  try {
-    const raw = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      if (trimmed.startsWith("[")) break; // Stop at the first TOML table section.
-      const match = /^([A-Za-z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
-      if (match && CODEX_CONFIG_KEYS.has(match[1])) {
-        values[match[1]] = match[2] ?? match[3] ?? "";
-      }
-    }
-  } catch { /* Best-effort read of non-secret Codex CLI defaults. */ }
-  return { path: configPath, exists: true, values };
-}
+const DIAGNOSTIC_MCP_ENV_KEYS = new Set([
+  "COMMANDCODEX_PERMISSION_MODE",
+  "COMMANDCODEX_WORKSPACE_NETWORK",
+  "COMMANDCODEX_WAIT_DIR",
+  "COMMANDCODEX_HOME",
+  "COMMANDCODEX_RUNS_DIR",
+  "COMMANDCODEX_BINDINGS_FILE",
+  "COMMANDCODEX_WORKERS_FILE",
+  "COMMANDCODEX_CODEX_BIN",
+  "COMMANDCODEX_DEFAULT_WORKER",
+  "COMMANDCODEX_DEFAULT_MODEL",
+  "COMMANDCODEX_DEFAULT_WAIT_SECONDS",
+  "COMMANDCODEX_MAX_WAIT_SECONDS",
+  "COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS",
+  "COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS",
+  "COMMANDCODEX_MAX_LOG_BYTES",
+  "COMMANDCODEX_MAX_BRIEF_CHARS",
+  "COMMANDCODEX_DETACH_JOBS",
+]);
 
 /**
  * Print environment and driver diagnostics (`commandcodex doctor`).
@@ -552,6 +544,7 @@ export async function runDoctor(
   let mcpEntrypoint: string | null = null;
   let mcpEntrypointExists: boolean | null = null;
   let installedMcpEnv: Record<string, string> | null = null;
+  let installedMcpEnvKeys: string[] | null = null;
   for (const relative of ["../../package.json", "../../../package.json"]) {
     try { repoVersion = JSON.parse(fs.readFileSync(new URL(relative, import.meta.url), "utf8")).version ?? null; break; } catch {}
   }
@@ -564,7 +557,11 @@ export async function runDoctor(
       mcpEntrypointExists = fs.existsSync(srv.args[0]);
     }
     if (srv?.env && typeof srv.env === "object" && !Array.isArray(srv.env)) {
-      installedMcpEnv = srv.env as Record<string, string>;
+      const keys = Object.keys(srv.env).sort();
+      installedMcpEnvKeys = keys.length ? keys : null;
+      installedMcpEnv = Object.fromEntries(keys
+        .filter((key) => DIAGNOSTIC_MCP_ENV_KEYS.has(key) && typeof srv.env[key] === "string")
+        .map((key) => [key, srv.env[key]]));
     }
   } catch {}
 
@@ -584,7 +581,7 @@ export async function runDoctor(
   const drivers = await Promise.all(
     registry.list().map((name) => registry.get(name).checkHealth(env)),
   );
-  const codexConfig = inspectCodexConfig(env);
+  const codexConfig = readCodexConfigDefaults(env);
 
   const report = {
     node: process.version,
@@ -598,6 +595,7 @@ export async function runDoctor(
     plugin_version_match: pluginVersion !== null && pluginVersion === repoVersion,
     mcp_entrypoint: mcpEntrypoint,
     mcp_entrypoint_exists: mcpEntrypointExists,
+    installed_mcp_env_keys: installedMcpEnvKeys,
     installed_mcp_env: installedMcpEnv,
     hooks_file_exists: fs.existsSync(path.join(pluginDir, "hooks.json")),
     agy_ok: agyOk,

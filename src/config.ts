@@ -50,6 +50,38 @@ export function expandHome(p: string, homeDir = os.homedir()): string {
   return p;
 }
 
+const CODEX_CONFIG_KEYS = new Set(["sandbox_mode", "approval_policy", "model", "model_reasoning_effort"]);
+const TOML_STRINGS_AND_COMMENTS = /"""(?:\\[\s\S]|[^"\\]|"(?!""))*"{3,5}|'''[\s\S]*?'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*/g;
+
+export function inspectCodexConfig(env: NodeJS.ProcessEnv = process.env): {
+  path: string;
+  exists: boolean;
+  values: Record<string, string> | null;
+} {
+  const codexHome = expandHome(env.CODEX_HOME?.trim() || "~/.codex");
+  const configPath = path.join(codexHome, "config.toml");
+  if (!fs.existsSync(configPath)) return { path: configPath, exists: false, values: null };
+
+  const values: Record<string, string> = {};
+  try {
+    const raw = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")
+      .replace(TOML_STRINGS_AND_COMMENTS, (token) => {
+        if (!token.startsWith('"""') && !token.startsWith("'''")) return token;
+        const value = token.slice(3, -3).replace(/^\r?\n/, "");
+        return /[\r\n]/.test(value) ? '""' : token[0] + value + token[0];
+      });
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("[")) break;
+      const match = /^([A-Za-z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
+      if (match && CODEX_CONFIG_KEYS.has(match[1])) values[match[1]] = match[2] ?? match[3] ?? "";
+    }
+  } catch { /* The user config may be unreadable. */ }
+  return { path: configPath, exists: true, values };
+}
+
+export { inspectCodexConfig as readCodexConfigDefaults };
+
 /**
  * Split a shell-like argument string respecting single and double quotes.
  */

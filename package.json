@@ -1,6 +1,6 @@
 {
   "name": "commandcodex",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "files": ["dist", "plugin", "scripts", "README.md", "LICENSE"],
   "description": "Ultra-thin Antigravity ⇄ Codex CLI 1:1 pairing with persistent sessions and completion wakeup.",
   "type": "module",

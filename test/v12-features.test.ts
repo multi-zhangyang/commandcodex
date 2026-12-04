@@ -14,10 +14,11 @@ import { DEFAULT_EXECUTOR_CHARTER, loadConfig } from "../src/config.js";
 import { buildCodexArgs, CodexExecDriver } from "../src/drivers/codex.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
 import { GenericExecDriver } from "../src/drivers/generic.js";
-import { formatTurnContract, JobManager, projectBriefForMcp, type ReviewInput, type SendInput } from "../src/jobs/manager.js";
+import { collectWorkspaceSnapshot, fingerprintSnapshot } from "../src/git/inspector.js";
+import { formatTurnContract, JobManager, parseReviewResult, projectBriefForMcp, type ReviewInput, type SendInput } from "../src/jobs/manager.js";
 import { createMcpServer } from "../src/mcp/server.js";
 import { BindingStore } from "../src/store/binding-store.js";
-import { acquireFileLock, adoptFileLock, isProcessAlive, isProcessGroupAlive } from "../src/store/file-lock.js";
+import { acquireFileLock, adoptFileLock, isProcessAlive, isProcessGroupAlive, readProcessIdentity } from "../src/store/file-lock.js";
 import { RunStore, truncateHeadAtBoundary } from "../src/store/run-store.js";
 import type { DriverCallbacks, JobBrief, JobMeta, TokenUsage, WorkerDriver, WorkerRunRequest } from "../src/types.js";
 
@@ -68,6 +69,16 @@ function fixture(t: TestContext, envOverrides: Record<string, string> = {}, usag
       return manager.wait(job.job_id, 3);
     },
   };
+}
+
+function storeJob(f: ReturnType<typeof fixture>, jobId: string, overrides: Partial<JobMeta> = {}): JobMeta {
+  const now = new Date().toISOString();
+  const meta: JobMeta = {
+    job_id: jobId, cwd: f.cwd, kind: "send", worker: "codex", status: "running", turn_number: 1,
+    permission_mode: "inherit", read_only: false, created_at: now, updated_at: now, ...overrides,
+  };
+  f.store.createRun(meta, "fixture");
+  return meta;
 }
 
 function createGateCodexScript(dir: string): string {
@@ -274,7 +285,7 @@ test("detached job survives MCP server restart, keeps wait.mjs alive, re-attache
   assert.deepEqual(turn2.turn_usage, tokens(50, 60, 5));
 });
 
-test("restarted MCP keeps cancellation pending until the worker and its descendants exit", {
+test("a peer MCP started before the job keeps cancellation pending until the worker and its descendants exit", {
   timeout: 15000, skip: process.platform === "win32",
 }, async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-detach-cancel-"));
@@ -312,6 +323,8 @@ test("restarted MCP keeps cancellation pending until the worker and its descenda
 
   const mcp1 = await connectMcp(mcpEnv);
   t.after(() => mcp1.close());
+  const mcp2 = await connectMcp(mcpEnv);
+  t.after(() => mcp2.close());
   const { body: stuck } = await mcp1.call("worker_send", {
     conversation_id: "cancel-pair",
     cwd: repoDir,
@@ -333,8 +346,6 @@ test("restarted MCP keeps cancellation pending until the worker and its descenda
   assert.equal(isProcessAlive(descendantPid), true);
 
   await mcp1.close();
-  const mcp2 = await connectMcp(mcpEnv);
-  t.after(() => mcp2.close());
 
   const cancellation = mcp2.call("worker_cancel", { job_id: stuck.job_id });
   let afterSignal: JobMeta | undefined;
@@ -500,6 +511,71 @@ test("a Linux zombie-only group no longer reserves its file lock", {
   }
 });
 
+test("stale lock reclamation serializes contenders and recovers an expired reclaim guard", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-reclaim-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "held.lock");
+  const guard = `${file}.reclaim`;
+  fs.writeFileSync(file, JSON.stringify({ pid: 2147483647, token: "stale" }));
+  fs.writeFileSync(guard, JSON.stringify({ pid: process.pid, pid_identity: readProcessIdentity(process.pid) }));
+  assert.throws(() => acquireFileLock(file, 0), /Resource is busy/);
+  const expired = new Date(Date.now() - 6000);
+  fs.utimesSync(guard, expired, expired);
+
+  const unlink = fs.unlinkSync;
+  let attempted = false;
+  let blocked: unknown;
+  t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
+    if (target === file && !attempted) {
+      attempted = true;
+      try { acquireFileLock(file, 0); }
+      catch (err) { blocked = err; }
+    }
+    unlink(target);
+  });
+  const owner = acquireFileLock(file, 0);
+  assert.equal(attempted, true);
+  assert.match(String(blocked), /Resource is busy/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).token, owner.token);
+  assert.equal(fs.existsSync(guard), false);
+  owner.release();
+});
+
+test("Linux PID reuse cannot hold a stale lease or signal the replacement process", {
+  skip: process.platform !== "linux", timeout: 8000,
+}, async (t) => {
+  const f = fixture(t);
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
+  const exited = once(child, "exit");
+  t.after(async () => { child.kill("SIGKILL"); await exited; });
+  const pid = child.pid;
+  const identity = readProcessIdentity(pid);
+  assert.ok(pid && identity);
+  const [boot, start] = identity.split(":");
+  const reused = `${boot}:${Number(start) - 1}`;
+  assert.equal(isProcessAlive(pid, identity), true);
+  assert.equal(isProcessGroupAlive(pid, identity), true);
+  for (const stale of [reused, `older-boot:${start}`]) {
+    assert.equal(isProcessAlive(pid, stale), false);
+    assert.equal(isProcessGroupAlive(pid, stale), false);
+  }
+
+  const file = path.join(f.dir, "reused.lock");
+  fs.writeFileSync(file, JSON.stringify({ pid, pid_identity: reused, worker_pid: pid, worker_identity: reused, token: "old" }));
+  const reclaimed = acquireFileLock(file, 0);
+  assert.notEqual(reclaimed.token, "old");
+  reclaimed.release();
+
+  const meta = storeJob(f, "reused-pid", {
+    owner_pid: pid, owner_identity: reused, runner_pid: pid, runner_identity: reused,
+    pid, pgid: pid, pid_identity: reused,
+  });
+  const brief = await f.manager.cancel(meta.job_id);
+  assert.equal(brief.status, "failed");
+  assert.match(brief.error ?? "", /no longer alive/);
+  assert.equal(isProcessAlive(pid, identity), true);
+});
+
 test("lock owner updates replace an intact file and a partial write leaves the old owner usable", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-v12-atomic-lock-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -527,12 +603,15 @@ test("lock owner updates replace an intact file and a partial write leaves the o
     oldOwners.push(readOwner());
     renameFile(temp, target);
   });
+  const workerIdentity = readProcessIdentity(process.pid);
+  const withWorker = { ...original, worker_pid: process.pid, ...(workerIdentity ? { worker_identity: workerIdentity } : {}) };
+  const transferred = { ...withWorker, pid: 2147483647 };
+  delete transferred.pid_identity;
   lock.setWorkerPid(process.pid);
-  lock.transferTo(process.pid + 1);
+  lock.transferTo(transferred.pid);
   const adopted = adoptFileLock(file, lock.token);
-  assert.deepEqual(oldOwners, [original, { ...original, worker_pid: process.pid },
-    { ...original, pid: process.pid + 1, worker_pid: process.pid }]);
-  assert.deepEqual(readOwner(), { ...original, worker_pid: process.pid });
+  assert.deepEqual(oldOwners, [original, withWorker, transferred]);
+  assert.deepEqual(readOwner(), withWorker);
   assert.deepEqual(fs.readdirSync(dir), ["active.lock"]);
   adopted.release();
   assert.deepEqual(fs.readdirSync(dir), []);
@@ -563,6 +642,31 @@ test("orphan reconciliation preserves terminal metadata committed after its firs
     assert.deepEqual(getMeta(job.job_id), terminalMeta);
     assert.equal(f.store.getSummary(job.job_id)?.status, status);
   }
+});
+
+test("wait, status, and session discover jobs launched after a peer started", { timeout: 7000 }, async (t) => {
+  const f = fixture(t);
+  const peers = Array.from({ length: 6 }, () => new JobManager(f.config, f.store, f.bindings, f.registry));
+  t.after(async () => { await Promise.all(peers.map((peer) => peer.shutdown(100))); });
+  const [waiter, statusPeer, sessionPeer, resetPeer, bindPeer, idPeer] = peers;
+  const conversationId = "late-job";
+  const job = await f.manager.send({ cwd: f.cwd, conversationId, message: "start after peers" });
+  const progress: string[] = [];
+  const waited = waiter.wait(job.job_id, 3, conversationId, (brief) => { progress.push(brief.status); });
+  const status = statusPeer.status(undefined, 10, conversationId);
+  assert.ok("jobs" in status);
+  assert.equal(status.active_job_id, job.job_id);
+  assert.equal(status.jobs[0].status, "running");
+  assert.equal(sessionPeer.session({ action: "get", conversationId }).active_job_id, job.job_id);
+  assert.throws(() => resetPeer.session({ action: "reset", conversationId }), /Cannot reset binding while job/);
+  assert.throws(() => bindPeer.session({ action: "bind", conversationId, cwd: f.cwd, sessionId: "other" }), /Cannot rebind while job/);
+
+  const interrupted = storeJob(f, "late-interrupted", { conversation_id: "other" });
+  assert.equal((idPeer.status(interrupted.job_id) as JobBrief).status, "failed");
+  assert.equal(f.store.getMeta(interrupted.job_id)?.current_activity, "interrupted");
+  await f.finish(job);
+  assert.equal((await waited).status, "completed");
+  assert.deepEqual(progress, ["running"]);
 });
 
 test("orphan crash recovery persists commands_run, recent_activity (last 15), stderr_tail (last 15), and monotonic turn_number", async (t) => {
@@ -952,7 +1056,146 @@ test("images pass-through validates files, emits --image= on exec and resume, an
   assert.deepEqual(reviewCalls.at(-1)?.images, [shot2]);
 });
 
-test("installer defaults to inherit, allows direct --permission-mode bypass, and doctor inspects ~/.codex/config.toml", async (t) => {
+test("compact status lists preview terminal replies and cap review scope while full and single-job details remain available", async (t) => {
+  const f = fixture(t);
+  const files = Array.from({ length: 25 }, (_, i) => `file-${i}.ts`);
+  const brief: JobBrief = {
+    job_id: "compact-review", cwd: f.cwd, worker: "codex", kind: "review", status: "completed", turn_number: 1,
+    duration_ms: 10, watch_command: "watch", artifacts_dir: f.dir,
+    last_message: "First line\n\tSecond line ".repeat(24), last_message_file: path.join(f.dir, "last-message.md"),
+    review_scope: { scope_files: files }, git_evidence: { is_git_repo: true, turn_diff_stat: "full diff stat" },
+  };
+  const running: JobBrief = { ...brief, job_id: "live-review", status: "running" };
+  const smallScope = { scope_files: files.slice(0, 20) };
+  assert.equal(projectBriefForMcp({ ...brief, review_scope: smallScope }).review_scope, smallScope);
+  const emojiEdge = { ...brief, last_message: "a".repeat(236) + "😀 tail" };
+  assert.equal(projectBriefForMcp(emojiEdge, "compact", { listRow: true }).last_message, "a".repeat(236) + "...");
+  t.mock.method(f.manager, "status", (jobId?: string) => jobId ? brief : { binding: null, active_job_id: running.job_id, jobs: [brief, running] });
+  const client = new Client({ name: "status-compact", version: "1" });
+  const server = createMcpServer(f.manager);
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(ct), server.connect(st)]);
+  t.after(async () => { await client.close(); await server.close(); });
+  const status = async (args: Record<string, unknown>) => {
+    const result = await client.callTool({ name: "worker_status", arguments: args });
+    assert.notEqual(result.isError, true);
+    return JSON.parse((result.content as Array<{ text: string }>)[0].text);
+  };
+
+  const compact = await status({});
+  const row = compact.jobs[0];
+  assert.equal(row.last_message.length, 240);
+  assert.doesNotMatch(row.last_message, /\s{2,}|[\r\n\t]/);
+  assert.equal(row.last_message_truncated, true);
+  assert.equal(row.last_message_file, brief.last_message_file);
+  assert.equal(row.git_evidence.turn_diff_stat, undefined);
+  assert.deepEqual(row.review_scope, { scope_files: files.slice(0, 20), scope_files_count: 25 });
+  assert.equal(compact.jobs[1].last_message, running.last_message);
+  assert.equal(compact.jobs[1].git_evidence.turn_diff_stat, "full diff stat");
+  const single = await status({ job_id: brief.job_id });
+  assert.equal(single.last_message, brief.last_message);
+  assert.equal(single.git_evidence.turn_diff_stat, "full diff stat");
+  assert.deepEqual((await status({ detail: "full" })).jobs, [brief, running]);
+});
+
+test("GC leaves live leases and other dot directories outside the retention count", (t) => {
+  const f = fixture(t);
+  const job = storeJob(f, "eligible", { status: "completed" });
+  const lockPath = path.join(f.store.runsDir, ".locks", "active.lock");
+  const lock = acquireFileLock(lockPath, 0);
+  t.after(() => lock.release());
+  const hidden = path.join(f.store.runsDir, ".future");
+  fs.mkdirSync(hidden);
+  const newer = new Date(Date.now() + 60_000);
+  fs.utimesSync(hidden, newer, newer);
+  t.mock.method(console, "log", () => {});
+  assert.equal(runGc(f.config, { keep: 1 }), 0);
+  assert.equal(fs.existsSync(f.store.runDir(job.job_id)), true);
+  assert.equal(runGc(f.config, { keep: 0 }), 0);
+  assert.equal(fs.existsSync(f.store.runDir(job.job_id)), false);
+  assert.equal(fs.existsSync(hidden), true);
+  assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).token, lock.token);
+});
+
+test("dirty fingerprints survive a new stash timestamp and detect worktree and index edits", { timeout: 8000 }, async (t) => {
+  const f = fixture(t);
+  const tracked = path.join(f.cwd, "tracked.txt");
+  const git = (args: string[]) => exec("git", ["-C", f.cwd, ...args]);
+  await git(["init", "-q"]);
+  fs.writeFileSync(tracked, "base\n");
+  await git(["add", "tracked.txt"]);
+  await git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "--no-gpg-sign", "-qm", "seed"]);
+  fs.writeFileSync(tracked, "dirty one\n");
+  const first = await collectWorkspaceSnapshot(f.cwd);
+  await delay(1100);
+  const repeated = await collectWorkspaceSnapshot(f.cwd);
+  assert.ok(first.baseline && repeated.baseline);
+  assert.notEqual(repeated.baseline, first.baseline);
+  assert.deepEqual(fingerprintSnapshot(repeated), fingerprintSnapshot(first));
+
+  fs.writeFileSync(tracked, "dirty two\n");
+  const changed = await collectWorkspaceSnapshot(f.cwd);
+  assert.notEqual(fingerprintSnapshot(changed)?.fingerprint, fingerprintSnapshot(first)?.fingerprint);
+  await git(["add", "tracked.txt"]);
+  fs.writeFileSync(tracked, "worktree stays here\n");
+  const stagedFirst = await collectWorkspaceSnapshot(f.cwd);
+  fs.writeFileSync(tracked, "a different staged version\n");
+  await git(["add", "tracked.txt"]);
+  fs.writeFileSync(tracked, "worktree stays here\n");
+  const stagedSecond = await collectWorkspaceSnapshot(f.cwd);
+  assert.ok(stagedFirst.worktreeTree && stagedFirst.indexTree && stagedSecond.indexTree);
+  assert.equal(stagedFirst.worktreeTree, stagedSecond.worktreeTree);
+  assert.equal(stagedFirst.status, stagedSecond.status);
+  assert.notEqual(stagedFirst.indexTree, stagedSecond.indexTree);
+  assert.notEqual(fingerprintSnapshot(stagedFirst)?.fingerprint, fingerprintSnapshot(stagedSecond)?.fingerprint);
+});
+
+test("both worker drivers settle after the leader exits with stdout and stderr inherited by a descendant", {
+  skip: process.platform === "win32", timeout: 7000,
+}, async (t) => {
+  const f = fixture(t);
+  const bin = path.join(f.dir, "worker-pipes.mjs");
+  fs.writeFileSync(bin, [
+    '#!/usr/bin/env node',
+    'import fs from "node:fs";',
+    'import { spawn } from "node:child_process";',
+    'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5500)"], { detached: true, stdio: ["ignore", "inherit", "inherit"] });',
+    'fs.writeSync(1, String(child.pid) + "\\n");',
+    'fs.writeSync(2, "leader stderr");',
+    'child.unref();',
+    'process.exit(0);',
+  ].join("\n"), { mode: 0o755 });
+  for (const driver of [new CodexExecDriver(bin), new GenericExecDriver({ name: "generic", command: bin })]) {
+    let descendant: number | undefined;
+    let stderr = "";
+    let timer: NodeJS.Timeout | undefined;
+    t.after(() => { if (descendant && isProcessAlive(descendant)) process.kill(descendant, "SIGKILL"); });
+    const exit = new Promise<number | null>((resolve) => {
+      driver.start({ jobId: "pipe-drain", cwd: f.cwd, kind: "send", prompt: "", permissionMode: "inherit", extraArgs: [] }, {
+        onStdoutLine: (line) => { descendant = Number(line); },
+        onStderrChunk: (chunk) => { stderr += chunk; },
+        onExit: ({ exitCode }) => resolve(exitCode),
+      });
+    });
+    try {
+      const timed = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${driver.name} kept waiting for inherited pipes`)), 2000); });
+      assert.equal(await Promise.race([exit, timed]), 0);
+      assert.equal(stderr, "leader stderr");
+      assert.ok(descendant && isProcessAlive(descendant));
+    } finally { clearTimeout(timer); }
+  }
+});
+
+test("review JSON accepts literal backticks in findings and rejects text after the final fence", () => {
+  const review = { verdict: "REQUEST_CHANGES", findings: [{ severity: "medium", issue: "Fence detection", suggestion: "Use ```ts\ncode\n```" }] };
+  const json = JSON.stringify(review, null, 2);
+  const fenced = `Review notes\r\n\`\`\`JSON \r\n${json}\r\n\`\`\`\t\r\n`;
+  assert.deepEqual(parseReviewResult(fenced), review);
+  assert.deepEqual(parseReviewResult(json), review);
+  assert.equal(parseReviewResult(`${fenced}unexpected text`).verdict, "INCOMPLETE");
+});
+
+test("installer resolves state paths and doctor reports only allowlisted installed env values", async (t) => {
   const f = fixture(t);
   const bin = path.join(f.dir, "bin");
   fs.mkdirSync(bin);
@@ -984,7 +1227,12 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
       ...baseEnv,
       COMMANDCODEX_MAX_BRIEF_CHARS: "5000",
       COMMANDCODEX_DETACH_JOBS: "true",
-      COMMANDCODEX_CODEX_BIN: "/custom/codex",
+      COMMANDCODEX_CODEX_BIN: "./custom/codex",
+      COMMANDCODEX_HOME: " ./state ",
+      COMMANDCODEX_RUNS_DIR: "./state/runs",
+      COMMANDCODEX_BINDINGS_FILE: "./state/bindings.json",
+      COMMANDCODEX_WAIT_DIR: "~/wait",
+      COMMANDCODEX_WORKERS_FILE: "./state/workers.json",
       COMMANDCODEX_DEFAULT_MODEL: "gpt-6.2-sol",
     },
   });
@@ -992,8 +1240,17 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
   assert.equal(savedConfig.env.COMMANDCODEX_PERMISSION_MODE, "bypass");
   assert.equal(savedConfig.env.COMMANDCODEX_MAX_BRIEF_CHARS, "5000");
   assert.equal(savedConfig.env.COMMANDCODEX_DETACH_JOBS, "true");
-  assert.equal(savedConfig.env.COMMANDCODEX_CODEX_BIN, "/custom/codex");
+  assert.equal(savedConfig.env.COMMANDCODEX_CODEX_BIN, path.resolve("custom/codex"));
+  assert.equal(savedConfig.env.COMMANDCODEX_HOME, path.resolve("state"));
+  assert.equal(savedConfig.env.COMMANDCODEX_RUNS_DIR, path.resolve("state/runs"));
+  assert.equal(savedConfig.env.COMMANDCODEX_BINDINGS_FILE, path.resolve("state/bindings.json"));
+  assert.equal(savedConfig.env.COMMANDCODEX_WAIT_DIR, path.join(f.dir, "wait"));
+  assert.equal(savedConfig.env.COMMANDCODEX_WORKERS_FILE, path.resolve("state/workers.json"));
   assert.equal(savedConfig.env.COMMANDCODEX_DEFAULT_MODEL, "gpt-6.2-sol");
+
+  await exec(process.execPath, ["scripts/install-agy.mjs"], { env: { ...baseEnv, COMMANDCODEX_CODEX_BIN: "codex" } });
+  savedConfig = JSON.parse(fs.readFileSync(installedPath, "utf8")).mcpServers.commandcodex;
+  assert.deepEqual(savedConfig.env, { COMMANDCODEX_CODEX_BIN: "codex" });
 
   // doctor inspects top-level non-secret keys in ~/.codex/config.toml and ignores nested sections/secrets.
   const codexDir = path.join(f.dir, ".codex");
@@ -1015,9 +1272,21 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
     if (origCodexHome !== undefined) process.env.CODEX_HOME = origCodexHome;
   });
 
-  let report: Record<string, unknown> = {};
-  t.mock.method(console, "log", (line: string) => { report = JSON.parse(line); });
+  const pluginDir = path.join(f.dir, ".gemini", "config", "plugins", "commandcodex");
+  fs.mkdirSync(pluginDir, { recursive: true });
+  const privateEnv = {
+    OPENAI_API_KEY: "secret-api-key-fixture",
+    COMMANDCODEX_WORKERS_JSON: "secret-worker-fixture",
+    COMMANDCODEX_EXTRA_ARGS: "secret-extra-args-fixture",
+    COMMANDCODEX_EXECUTOR_CHARTER: "secret-charter-fixture",
+  };
+  fs.writeFileSync(path.join(pluginDir, "mcp_config.json"), JSON.stringify({
+    mcpServers: { commandcodex: { env: { ...privateEnv, COMMANDCODEX_MAX_BRIEF_CHARS: "5000" } } },
+  }));
+  let stdout = "";
+  t.mock.method(console, "log", (line: string) => { stdout = line; });
   assert.equal(await runDoctor(f.config, f.registry), 0);
+  const report = JSON.parse(stdout);
   assert.equal(report.default_workspace_network, false);
   assert.equal(report.detach_jobs, true);
   assert.equal(report.max_brief_chars, 4800);
@@ -1029,7 +1298,17 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
     approval_policy: "never",
     model_reasoning_effort: "high",
   });
-  assert.equal(JSON.stringify(report).includes("super-secret"), false);
+  assert.deepEqual(report.installed_mcp_env_keys, [
+    "COMMANDCODEX_EXECUTOR_CHARTER",
+    "COMMANDCODEX_EXTRA_ARGS",
+    "COMMANDCODEX_MAX_BRIEF_CHARS",
+    "COMMANDCODEX_WORKERS_JSON",
+    "OPENAI_API_KEY",
+  ]);
+  assert.deepEqual(report.installed_mcp_env, { COMMANDCODEX_MAX_BRIEF_CHARS: "5000" });
+  for (const secret of ["super-secret-must-not-appear", ...Object.values(privateEnv)]) {
+    assert.equal(stdout.includes(secret), false);
+  }
 });
 
 test("comprehensive hardening: corrupt sequence recovery, 4MB codex JSONL, tilde paths, compact bindings, cross-process busy, gc refs, and CLI help", async (t) => {
@@ -1104,7 +1383,7 @@ process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "age
 
   // 4. Orphan crash recovery persists last-message.md + last_message_file when partial reply exceeds maxBriefChars.
   const longJob = await f.manager.send({ cwd: f.cwd, conversationId: "crash-msg", message: "big partial" });
-  const longText = `${"Line of output\n".repeat(80)}`;
+  const longText = "Line of output\n".repeat(5000);
   f.emit(longJob, { type: "item.completed", item: { type: "agent_message", text: longText } });
   const crashMeta = f.store.getMeta(longJob.job_id)!;
   await f.manager.cancel(longJob.job_id);

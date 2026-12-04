@@ -23,8 +23,8 @@ import {
 } from "../git/inspector.js";
 import { activityFields } from "./activity.js";
 import { WaitBridge } from "./wait-bridge.js";
-import { acquireFileLock, adoptFileLock, isProcessAlive, isProcessGroupAlive, type FileLock } from "../store/file-lock.js";
-import { forceKillProcessGroup, killProcessGroup } from "../drivers/process-group.js";
+import { acquireFileLock, adoptFileLock, isProcessAlive, isProcessGroupAlive, readProcessIdentity, type FileLock } from "../store/file-lock.js";
+import { forceKillProcessGroup } from "../drivers/process-group.js";
 import { BindingStore } from "../store/binding-store.js";
 import { RunStore, aggregateConversationUsage, computeRecentTrend, historyRow, truncateHead, truncateHeadAtBoundary } from "../store/run-store.js";
 import { formatContextPacket, formatTurnContract, parseReviewResult } from "./review.js";
@@ -97,16 +97,26 @@ function clipLabel(value: string, maxChars: number): string {
   return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 3)}...`;
 }
 
-export function projectBriefForMcp(brief: JobBrief, detail: BriefDetail = "compact"): JobBrief {
+export function projectBriefForMcp(brief: JobBrief, detail: BriefDetail = "compact", options?: { listRow?: boolean }): JobBrief {
   if (detail === "full") return brief;
   const git = brief.git_evidence;
+  const scope = brief.review_scope;
+  const listRow = options?.listRow && brief.status !== "running";
+  const preview = listRow ? brief.last_message?.replace(/\s+/g, " ").trim() : undefined;
+  const clipped = preview !== undefined && preview.length > 240;
   return {
     ...brief,
+    ...(preview === undefined ? {} : { last_message: clipped ? `${truncateHeadAtBoundary(preview, 237).content}...` : preview }),
+    ...(clipped ? { last_message_truncated: true } : {}),
+    ...(scope?.scope_files && scope.scope_files.length > 20 ? {
+      review_scope: { ...scope, scope_files: scope.scope_files.slice(0, 20), scope_files_count: scope.scope_files.length },
+    } : {}),
     commands_run: brief.status === "completed" ? undefined : brief.commands_run?.slice(-3).map((c) => clipLabel(c, 120)),
     git_evidence: git ? {
       is_git_repo: git.is_git_repo, branch: git.branch,
       repo_dirty_count: git.repo_dirty_count ?? git.changed_files?.length,
-      turn_changed_files: git.turn_changed_files, turn_diff_stat: git.turn_diff_stat,
+      turn_changed_files: git.turn_changed_files,
+      ...(listRow ? {} : { turn_diff_stat: git.turn_diff_stat }),
       ...(git.removed_untracked_files?.length ? { removed_untracked_files: git.removed_untracked_files } : {}),
       ...(git.edited_ignored_files?.length ? { edited_ignored_files: git.edited_ignored_files } : {}),
       unexpected_changed_files: git.unexpected_changed_files, turn_baseline_ref: git.turn_baseline_ref, error: git.error,
@@ -501,6 +511,11 @@ export class JobManager {
       );
     }
 
+    const bindingJobId = this.bindingStore.get(conversationId)?.latest_job_id;
+    if (bindingJobId) this.reconcileJob(bindingJobId);
+    const latestJobId = this.store.queryRuns({ conversationId, limit: 1 })[0]?.job_id;
+    if (latestJobId && latestJobId !== bindingJobId) this.reconcileJob(latestJobId);
+
     if (input.action === "get") {
       const binding = this.bindingStore.get(conversationId);
       const activeJobId = this.activeByConversation.get(conversationId);
@@ -585,6 +600,7 @@ export class JobManager {
   ): Promise<JobBrief> {
     this.reconcileOrphans();
     const resolvedJobId = this.resolveJobIdForControl(jobId, conversationId);
+    this.reconcileJob(resolvedJobId);
     const active = this.activeJobs.get(resolvedJobId);
     if (!active) {
       if (this.orphanJobs.has(resolvedJobId)) {
@@ -617,6 +633,7 @@ export class JobManager {
     if (conversationId !== undefined && !conversationId.trim()) throw new Error("conversation_id must not be empty");
     if (jobId) {
       jobId = this.resolveJobIdForControl(jobId, conversationId);
+      this.reconcileJob(jobId);
       const active = this.activeJobs.get(jobId);
       if (active) {
         return this.buildRunningBrief(active);
@@ -627,21 +644,19 @@ export class JobManager {
     }
 
     const trimmedConv = conversationId?.trim();
-    const binding = trimmedConv ? this.bindingStore.get(trimmedConv) ?? null : null;
-    const activeJobId = trimmedConv
-      ? this.activeByConversation.get(trimmedConv) ?? null
-      : null;
-
+    const bindingJobId = trimmedConv ? this.bindingStore.get(trimmedConv)?.latest_job_id : undefined;
+    if (bindingJobId) this.reconcileJob(bindingJobId);
     const metas = this.store.queryRuns({ conversationId: trimmedConv, limit });
     const jobs = metas.map((meta) => {
-      const active = this.activeJobs.get(meta.job_id);
-      if (active) return this.buildRunningBrief(active);
-      return this.briefForMeta(meta);
+      if (meta.status !== "running" || this.activeJobs.has(meta.job_id)) return this.briefForMeta(meta);
+      this.reconcileJob(meta.job_id);
+      return this.briefForMeta(this.store.getMeta(meta.job_id) ?? meta);
     });
+    const binding = trimmedConv ? this.bindingStore.get(trimmedConv) : undefined;
     return {
       conversation_id: trimmedConv,
       binding: binding ? formatBindingView(binding) : null,
-      active_job_id: activeJobId,
+      active_job_id: trimmedConv ? this.activeByConversation.get(trimmedConv) ?? null : null,
       jobs,
     };
   }
@@ -649,6 +664,7 @@ export class JobManager {
   async cancel(jobId?: string, conversationId?: string): Promise<JobBrief> {
     this.reconcileOrphans();
     const resolvedJobId = this.resolveJobIdForControl(jobId, conversationId);
+    this.reconcileJob(resolvedJobId);
     const active = this.activeJobs.get(resolvedJobId);
     if (!active) {
       const meta = this.store.getMeta(resolvedJobId);
@@ -656,12 +672,14 @@ export class JobManager {
         throw new Error(`Job "${resolvedJobId}" not found.`);
       }
       if (meta.status === "running") {
-        if (meta.runner_pid && isProcessAlive(meta.runner_pid)) {
-          try { process.kill(meta.runner_pid, "SIGTERM"); } catch { /* Runner may have exited. */ }
+        const runnerPid = meta.runner_pid;
+        const runnerAlive = () => isProcessAlive(runnerPid, meta.runner_identity);
+        if (runnerPid && runnerAlive()) {
+          try { process.kill(runnerPid, "SIGTERM"); } catch { /* Runner may have exited. */ }
           const graceDeadline = Date.now() + 3500;
           while (Date.now() < graceDeadline) {
             const latest = this.store.getMeta(resolvedJobId);
-            if (latest && latest.status !== "running" && !isProcessAlive(meta.runner_pid)) {
+            if (latest && latest.status !== "running" && !runnerAlive()) {
               this.forgetOrphan(meta);
               return this.briefForMeta(latest);
             }
@@ -676,12 +694,12 @@ export class JobManager {
           if (this.workerAlive(currentMeta)) {
             forceKillProcessGroup(currentMeta.pgid ?? currentMeta.pid);
           }
-          forceKillProcessGroup(meta.runner_pid);
+          if (runnerAlive() || isProcessGroupAlive(runnerPid, meta.runner_identity)) forceKillProcessGroup(runnerPid);
           const forceDeadline = Date.now() + 1000;
-          while ((this.workerAlive(currentMeta) || isProcessAlive(meta.runner_pid)) && Date.now() < forceDeadline) {
+          while ((this.workerAlive(currentMeta) || runnerAlive()) && Date.now() < forceDeadline) {
             await new Promise((resolve) => setTimeout(resolve, 50));
           }
-          if (this.workerAlive(currentMeta) || isProcessAlive(meta.runner_pid)) {
+          if (this.workerAlive(currentMeta) || runnerAlive()) {
             throw new Error("Detached runner or worker is still alive; cancellation has not completed");
           }
           this.forgetOrphan(currentMeta);
@@ -697,13 +715,24 @@ export class JobManager {
           return brief;
         }
         if (this.workerAlive(meta)) {
-          killProcessGroup(meta.pgid ?? meta.pid, 500);
+          const pgid = meta.pgid ?? meta.pid;
+          const target = pgid && isProcessGroupAlive(pgid, meta.pid_identity) ? -pgid
+            : isProcessAlive(meta.pid, meta.pid_identity) ? meta.pid : undefined;
+          if (target) {
+            try { process.kill(target, "SIGTERM"); } catch { /* Worker may have exited. */ }
+          }
+          const forceAt = Date.now() + 500;
           const deadline = Date.now() + 2000;
+          let forced = false;
           while (this.workerAlive(meta) && Date.now() < deadline) {
+            if (!forced && Date.now() >= forceAt) {
+              forceKillProcessGroup(pgid);
+              forced = true;
+            }
             await new Promise((resolve) => setTimeout(resolve, 50));
           }
           if (this.workerAlive(meta)) throw new Error("Worker is still alive; cancellation has not completed");
-        } else if (isProcessAlive(meta.owner_pid)) {
+        } else if (isProcessAlive(meta.owner_pid, meta.owner_identity)) {
           throw new Error("This job is being prepared by another live supervisor; cancel it there");
         }
         this.forgetOrphan(meta);
@@ -833,7 +862,7 @@ export class JobManager {
   }
 
   private workerAlive(meta: JobMeta): boolean {
-    return isProcessAlive(meta.pid) || isProcessGroupAlive(meta.pgid ?? meta.pid);
+    return isProcessAlive(meta.pid, meta.pid_identity) || isProcessGroupAlive(meta.pgid ?? meta.pid, meta.pid_identity);
   }
 
   private workspaceKey(meta: JobMeta): string {
@@ -858,63 +887,68 @@ export class JobManager {
 
   /** Retain live processes as reservations; a restart is not proof that a worker exited. */
   private reconcileOrphans(scan = false): void {
-    const metas = scan ? this.store.listRuns(Infinity) : [...this.orphanJobs.values()];
-    for (const previous of metas) {
-      if (this.activeJobs.has(previous.job_id)) continue;
-      const meta = this.store.getMeta(previous.job_id) ?? previous;
-      if (meta.status !== "running") {
-        this.forgetOrphan(previous);
-        continue;
-      }
-      if (this.workerAlive(meta) || isProcessAlive(meta.owner_pid)) {
-        try { meta.cwd = fs.realpathSync.native(meta.cwd); } catch { meta.cwd = path.resolve(meta.cwd); }
-        this.orphanJobs.set(meta.job_id, meta);
-        this.activeByCwd.set(this.workspaceKey(meta), meta.job_id);
-        if (meta.conversation_id) this.activeByConversation.set(meta.conversation_id, meta.job_id);
-      } else {
-        const latest = this.store.getMeta(meta.job_id);
-        this.forgetOrphan(previous);
-        if (latest && latest.status !== "running") continue;
-        meta.status = "failed";
-        meta.finished_at = new Date().toISOString();
-        meta.updated_at = meta.finished_at;
-        meta.duration_ms = Math.max(0, Date.now() - Date.parse(meta.created_at));
-        meta.error = "Supervisor disconnected and worker is no longer alive; exit status is unavailable";
-        meta.current_activity = "interrupted";
-        const brief = this.briefFromStoredMeta(meta, true);
-        if (brief.session_id && !meta.session_id) meta.session_id = brief.session_id;
-        if (brief.last_message_truncated) {
-          const recovered = this.recoverLogDiagnostics(meta.job_id, true);
-          if (recovered.lastMessage) {
-            try {
-              this.store.writeLastMessage(meta.job_id, recovered.lastMessage);
-              const filePath = this.store.artifactPath(meta.job_id, "last-message.md");
-              brief.last_message_file = filePath;
-              brief.hint = [
-                brief.hint,
-                `last_message truncated; full reply saved at ${filePath} (or call worker_inspect(job_id, section='last_message')).`,
-              ].filter(Boolean).join("\n");
-            } catch { /* Best-effort partial reply persistence during crash recovery. */ }
-          }
-        }
-        if (meta.kind === "send" && meta.conversation_id && meta.session_id) {
-          try {
-            this.bindingStore.update(meta.conversation_id, (binding) => binding.session_id === meta.session_id
-              ? {
-                  ...binding,
-                  turn_count: Math.max(binding.turn_count, meta.turn_number),
-                  latest_job_id: binding.latest_job_id || meta.job_id,
-                  last_session_turn_job_id: binding.last_session_turn_job_id || meta.job_id,
-                  updated_at: meta.finished_at!,
-                }
-              : binding);
-          } catch { /* Best-effort monotonic binding recovery. */ }
-        }
-        this.store.writeSummary(meta.job_id, brief);
-        this.store.writeMeta(meta);
-        this.waitBridge.writeTerminal(brief);
+    const jobIds = scan ? this.store.listRuns(Infinity).map((meta) => meta.job_id) : [...this.orphanJobs.keys()];
+    for (const jobId of jobIds) this.reconcileJob(jobId);
+  }
+
+  private reconcileJob(jobId: string): void {
+    if (this.activeJobs.has(jobId)) return;
+    const previous = this.orphanJobs.get(jobId);
+    const meta = this.store.getMeta(jobId) ?? previous;
+    if (!meta) return;
+    if (meta.status !== "running") {
+      this.forgetOrphan(previous ?? meta);
+      return;
+    }
+    if (this.workerAlive(meta) || isProcessAlive(meta.owner_pid, meta.owner_identity)) {
+      try { meta.cwd = fs.realpathSync.native(meta.cwd); } catch { meta.cwd = path.resolve(meta.cwd); }
+      this.orphanJobs.set(jobId, meta);
+      this.activeByCwd.set(this.workspaceKey(meta), jobId);
+      if (meta.conversation_id) this.activeByConversation.set(meta.conversation_id, jobId);
+      return;
+    }
+
+    const latest = this.store.getMeta(jobId);
+    this.forgetOrphan(previous ?? meta);
+    if (latest && latest.status !== "running") return;
+    meta.status = "failed";
+    meta.finished_at = new Date().toISOString();
+    meta.updated_at = meta.finished_at;
+    meta.duration_ms = Math.max(0, Date.now() - Date.parse(meta.created_at));
+    meta.error = "Supervisor disconnected and worker is no longer alive; exit status is unavailable";
+    meta.current_activity = "interrupted";
+    const brief = this.briefFromStoredMeta(meta, true);
+    if (brief.session_id && !meta.session_id) meta.session_id = brief.session_id;
+    if (brief.last_message_truncated) {
+      const recovered = this.recoverLogDiagnostics(jobId, true);
+      if (recovered.lastMessage) {
+        try {
+          this.store.writeLastMessage(jobId, recovered.lastMessage);
+          const filePath = this.store.artifactPath(jobId, "last-message.md");
+          brief.last_message_file = filePath;
+          brief.hint = [
+            brief.hint,
+            `last_message truncated; full reply saved at ${filePath} (or call worker_inspect(job_id, section='last_message')).`,
+          ].filter(Boolean).join("\n");
+        } catch { /* Best-effort partial reply persistence during crash recovery. */ }
       }
     }
+    if (meta.kind === "send" && meta.conversation_id && meta.session_id) {
+      try {
+        this.bindingStore.update(meta.conversation_id, (binding) => binding.session_id === meta.session_id
+          ? {
+              ...binding,
+              turn_count: Math.max(binding.turn_count, meta.turn_number),
+              latest_job_id: binding.latest_job_id || jobId,
+              last_session_turn_job_id: binding.last_session_turn_job_id || jobId,
+              updated_at: meta.finished_at!,
+            }
+          : binding);
+      } catch { /* Best-effort monotonic binding recovery. */ }
+    }
+    this.store.writeSummary(jobId, brief);
+    this.store.writeMeta(meta);
+    this.waitBridge.writeTerminal(brief);
   }
 
   private briefForMeta(meta: JobMeta): JobBrief {
@@ -1269,6 +1303,7 @@ export class JobManager {
       allowed_paths: params.allowedPaths ? [...params.allowedPaths] : undefined,
       binding_origin: params.bindingOrigin,
       owner_pid: process.pid,
+      owner_identity: readProcessIdentity(process.pid),
       last_activity_at: now,
       current_activity: "preparing workspace snapshot",
       phase: "preparing",
@@ -1578,6 +1613,7 @@ export class JobManager {
           spawned = true;
           this.resetIdleTimer(active);
           active.meta.pid = pid;
+          active.meta.pid_identity = readProcessIdentity(pid);
           active.meta.pgid = pid;
           for (const lock of active.locks) {
             try { lock.setWorkerPid(pid); }
@@ -1774,8 +1810,11 @@ export class JobManager {
       runner.stdin.on("error", () => {});
 
       for (const lock of locks) lock.transferTo(runner.pid);
+      const runnerIdentity = readProcessIdentity(runner.pid);
       meta.owner_pid = runner.pid;
+      meta.owner_identity = runnerIdentity;
       meta.runner_pid = runner.pid;
+      meta.runner_identity = runnerIdentity;
       meta.updated_at = new Date().toISOString();
       this.store.writeMeta(meta);
       this.waitBridge.writeDetachedRunning(meta, runner.pid);
@@ -1845,8 +1884,11 @@ export class JobManager {
         adoptedLocks.push(adoptFileLock(file, token));
       }
 
+      const identity = readProcessIdentity(process.pid);
       meta.owner_pid = process.pid;
+      meta.owner_identity = identity;
       meta.runner_pid = process.pid;
+      meta.runner_identity = identity;
       meta.updated_at = new Date().toISOString();
       this.store.writeMeta(meta);
 
@@ -2040,11 +2082,11 @@ export class JobManager {
 
     try {
       const pgid = active.meta.pgid ?? active.meta.pid;
-      if ((status === "cancelled" || status === "timed_out") && isProcessGroupAlive(pgid)) {
+      if ((status === "cancelled" || status === "timed_out") && isProcessGroupAlive(pgid, active.meta.pid_identity)) {
         if (active.handle.forceKill) active.handle.forceKill();
         else forceKillProcessGroup(pgid);
         const deadline = Date.now() + 500;
-        while (Date.now() < deadline && isProcessGroupAlive(pgid)) {
+        while (Date.now() < deadline && isProcessGroupAlive(pgid, active.meta.pid_identity)) {
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
       }
@@ -2387,7 +2429,7 @@ export class JobManager {
     try {
       const eventsPath = this.store.artifactPath(jobId, "events.jsonl");
       if (fs.existsSync(eventsPath)) {
-        const events = this.store.readArtifact(jobId, "events", { maxChars: 65_536 });
+        const events = this.store.readArtifact(jobId, "events", { maxChars: (includeFullDiagnostics ? 4 * 1024 : 512) * 1024 });
         if (events.content.trim()) {
           const parser = new JsonlStreamParser();
           parser.push(events.content);

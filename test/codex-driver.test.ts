@@ -107,6 +107,83 @@ test("buildCodexArgs throws if resume lacks sessionId", () => {
   );
 });
 
+const resumeWithDefaults = {
+  resume: true,
+  sessionId: "paired-session",
+  inheritedCodexConfig: { sandbox_mode: "danger-full-access", approval_policy: "never" },
+};
+
+test("resumed inherit restores the two Codex permission defaults", () => {
+  assert.deepEqual(buildCodexArgs(makeReq(resumeWithDefaults)), [
+    "exec", "resume", "--json", "-c", 'sandbox_mode="danger-full-access"', "-c", 'approval_policy="never"',
+    "paired-session", "-",
+  ]);
+});
+
+test("explicit CLI permission overrides suppress the matching inherited defaults", () => {
+  for (const extraArgs of [
+    ["-s", "workspace-write", "-a", "on-request"],
+    ["-sworkspace-write", "--ask-for-approval=on-request"],
+    ["--sandbox=workspace-write", "-a=on-request"],
+    ["-c", 'sandbox_mode="workspace-write"', "--config", 'approval_policy="on-request"'],
+    ["--config=sandbox_mode='workspace-write'", "-c=approval_policy='on-request'"],
+    ["-csandbox_mode='workspace-write'", "--config=approval_policy='on-request'"],
+    ["--dangerously-bypass-approvals-and-sandbox"], ["--yolo"], ["--full-auto"],
+  ]) {
+    assert.deepEqual(buildCodexArgs(makeReq({ ...resumeWithDefaults, extraArgs })), [
+      "exec", "resume", "--json", ...extraArgs, "paired-session", "-",
+    ]);
+  }
+  assert.deepEqual(buildCodexArgs(makeReq({ ...resumeWithDefaults, extraArgs: ["--sandbox", "read-only"] })), [
+    "exec", "resume", "--json", "-c", 'approval_policy="never"', "--sandbox", "read-only", "paired-session", "-",
+  ]);
+  assert.deepEqual(buildCodexArgs(makeReq({ ...resumeWithDefaults, extraArgs: ["-c", 'approval_policy="on-request"'] })), [
+    "exec", "resume", "--json", "-c", 'sandbox_mode="danger-full-access"', "-c", 'approval_policy="on-request"', "paired-session", "-",
+  ]);
+});
+
+test("fresh inherit and explicit permission modes ignore the resumed defaults", () => {
+  assert.deepEqual(buildCodexArgs(makeReq({ ...resumeWithDefaults, resume: false })), ["exec", "--json", "-"]);
+  for (const permissionMode of ["read-only", "workspace-write", "bypass"] as const) {
+    assert.deepEqual(
+      buildCodexArgs(makeReq({ ...resumeWithDefaults, permissionMode })),
+      buildCodexArgs(makeReq({ resume: true, sessionId: resumeWithDefaults.sessionId, permissionMode })),
+    );
+  }
+});
+
+test("CodexExecDriver reads the configured CODEX_HOME and restores defaults in spawned resume argv", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cc-codex-defaults-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "config.toml"), [
+    '\uFEFFsandbox_mode = "danger-full-access"',
+    'approval_policy = "never"',
+    'developer_instructions = """',
+    'sandbox_mode = "read-only"',
+    'approval_policy = "on-request"',
+    '"""',
+    'model = "fixture-model"',
+    '[profiles.restricted]',
+    'sandbox_mode = "read-only"',
+  ].join("\n"));
+  const bin = path.join(dir, "codex-fixture.mjs");
+  fs.writeFileSync(bin, '#!/usr/bin/env node\nconsole.log(JSON.stringify(process.argv.slice(2)));\n', { mode: 0o755 });
+  const driver = new CodexExecDriver(bin);
+  const req = makeReq({ cwd: dir, resume: true, sessionId: "paired-session", env: { ...process.env, CODEX_HOME: dir } });
+  driver.validateRequest(req);
+  const lines: string[] = [];
+  const result = await new Promise<{ exitCode: number | null; error?: string }>((resolve) => {
+    driver.start(req, { onStdoutLine: (line) => lines.push(line), onStderrChunk() {}, onExit: resolve });
+  });
+  assert.equal(result.exitCode, 0, result.error);
+  const args = JSON.parse(lines[0]) as string[];
+  assert.deepEqual(args.slice(0, 7), [
+    "exec", "resume", "--json", "-c", 'sandbox_mode="danger-full-access"', "-c", 'approval_policy="never"',
+  ]);
+  assert.deepEqual(args.slice(-2), ["paired-session", "-"]);
+  assert.equal(args.includes("fixture-model"), false);
+});
+
 test("workspace-write explicitly overrides sandbox and approval policy on new and resumed turns", () => {
   for (const resume of [false, true]) {
     const args = buildCodexArgs(makeReq({ resume, sessionId: "session", permissionMode: "workspace-write" }));

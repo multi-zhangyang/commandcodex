@@ -59,8 +59,17 @@ function installCliSymlink() {
   console.log(`[install] Symlinked CLI: ${linkPath} -> ${distEntry}`);
 }
 
+function expandHome(value) {
+  if (value === "~") return os.homedir();
+  return value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
+}
+
 function installEnv(permissionMode) {
   const envBlock = {};
+  const pathKeys = new Set([
+    "COMMANDCODEX_HOME", "COMMANDCODEX_RUNS_DIR", "COMMANDCODEX_BINDINGS_FILE",
+    "COMMANDCODEX_WAIT_DIR", "COMMANDCODEX_WORKERS_FILE",
+  ]);
   if (permissionMode && permissionMode !== "inherit") {
     envBlock.COMMANDCODEX_PERMISSION_MODE = permissionMode;
   }
@@ -85,7 +94,11 @@ function installEnv(permissionMode) {
     "COMMANDCODEX_DETACH_JOBS",
     "COMMANDCODEX_EXECUTOR_CHARTER",
   ]) {
-    if (process.env[name] !== undefined) envBlock[name] = process.env[name];
+    const value = process.env[name];
+    if (value === undefined) continue;
+    const trimmed = value.trim();
+    const binaryPath = name === "COMMANDCODEX_CODEX_BIN" && (trimmed === "~" || /[\\/]/.test(trimmed));
+    envBlock[name] = trimmed && (pathKeys.has(name) || binaryPath) ? path.resolve(expandHome(trimmed)) : value;
   }
   return envBlock;
 }

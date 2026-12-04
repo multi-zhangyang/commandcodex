@@ -2,7 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import { buildAugmentedEnv, resolveBinary } from "../config.js";
+import { buildAugmentedEnv, readCodexConfigDefaults, resolveBinary } from "../config.js";
 import { shellQuote } from "./shell-quote.js";
 import {
   createBoundedLineReader,
@@ -41,6 +41,27 @@ const READ_ONLY_FORBIDDEN_FLAGS = new Set([
   "--approve-for-me",
   "--full-auto",
 ]);
+
+function inheritedPermissionArgs(
+  config: NonNullable<WorkerRunRequest["inheritedCodexConfig"]>,
+  extraArgs: string[],
+): string[] {
+  let { sandbox_mode, approval_policy } = config;
+  for (const [index, arg] of extraArgs.entries()) {
+    if (READ_ONLY_FORBIDDEN_FLAGS.has(arg)) return [];
+    const configArg = arg === "-c" || arg === "--config"
+      ? extraArgs[index + 1]
+      : /^(?:-c=?|--config=)(.+)$/.exec(arg)?.[1];
+    if (/^(?:-s|--sandbox(?:=|$))/.test(arg) || /^\s*sandbox_mode\s*=/.test(configArg ?? "")) {
+      sandbox_mode = undefined;
+    }
+    if (/^(?:-a|--ask-for-approval(?:=|$))/.test(arg) || /^\s*approval_policy\s*=/.test(configArg ?? "")) {
+      approval_policy = undefined;
+    }
+  }
+  return Object.entries({ sandbox_mode, approval_policy })
+    .flatMap(([key, value]) => value ? ["-c", `${key}=${JSON.stringify(value)}`] : []);
+}
 
 function isNonReadOnlySandboxValue(rawValue: string): boolean {
   const normalized = rawValue.trim().replace(/^["']|["']$/g, "");
@@ -214,6 +235,9 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
     }
   }
 
+  if (req.resume === true && req.permissionMode === "inherit" && req.inheritedCodexConfig) {
+    args.push(...inheritedPermissionArgs(req.inheritedCodexConfig, req.extraArgs));
+  }
   // Place extraArgs before permissionArgs so explicit permissionMode takes final precedence.
   if (req.extraArgs.length > 0) {
     args.push(...req.extraArgs);
@@ -259,8 +283,16 @@ export class CodexExecDriver implements WorkerDriver {
     return filterReadOnlySafeArgs(args);
   }
 
+  private argsForRequest(req: WorkerRunRequest, env: NodeJS.ProcessEnv): string[] {
+    if (req.resume === true && req.permissionMode === "inherit" && !req.inheritedCodexConfig) {
+      const { values } = readCodexConfigDefaults(env);
+      req = { ...req, inheritedCodexConfig: { sandbox_mode: values?.sandbox_mode, approval_policy: values?.approval_policy } };
+    }
+    return buildCodexArgs(req);
+  }
+
   validateRequest(req: WorkerRunRequest): void {
-    const args = buildCodexArgs(req);
+    const args = this.argsForRequest(req, req.env ?? process.env);
     if (req.cwd.includes("\0") || args.some((arg) => arg.includes("\0"))) {
       throw new Error("Worker arguments and cwd must not contain null bytes");
     }
@@ -269,7 +301,7 @@ export class CodexExecDriver implements WorkerDriver {
   start(req: WorkerRunRequest, callbacks: DriverCallbacks): WorkerHandle {
     const env = buildAugmentedEnv(req.env ?? process.env);
     const resolved = resolveBinary(this.codexBin, env.PATH) ?? this.codexBin;
-    const args = buildCodexArgs(req);
+    const args = this.argsForRequest(req, env);
 
     const child = spawn(resolved, args, {
       cwd: req.cwd,
@@ -285,6 +317,7 @@ export class CodexExecDriver implements WorkerDriver {
     }, 4 * 1024 * 1024);
     let exited = false;
     let killTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
 
     const finish = (
       exitCode: number | null,
@@ -293,6 +326,7 @@ export class CodexExecDriver implements WorkerDriver {
     ): void => {
       if (exited) return;
       exited = true;
+      clearTimeout(drainTimer);
       if (killTimer) {
         clearTimeout(killTimer);
         killTimer = undefined;
@@ -315,6 +349,15 @@ export class CodexExecDriver implements WorkerDriver {
       finish(null, null, `Failed to spawn codex (${resolved}): ${err.message}`);
     });
 
+    child.on("exit", (code, signal) => {
+      if (exited) return;
+      drainTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(code, signal);
+      }, 250);
+      drainTimer.unref();
+    });
     child.on("close", (code, signal) => {
       finish(code, signal);
     });

@@ -85,6 +85,8 @@ export interface WorkspaceSnapshot {
   root?: string;
   head?: string;
   baseline?: string;
+  worktreeTree?: string;
+  indexTree?: string;
   status?: string;
   untracked: Record<string, string>;
   untrackedPaths: string[];
@@ -136,8 +138,16 @@ export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSn
   if (!head.ok && head.stderr.trim()) errors.push(head.error!);
 
   if (snapshot.head && status.ok) {
-    try { snapshot.baseline = await trackedBaseline(root, snapshot.head); }
-    catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
+    try {
+      snapshot.baseline = await trackedBaseline(root, snapshot.head);
+      const refs = [snapshot.baseline];
+      if (snapshot.baseline !== snapshot.head) refs.push(`${snapshot.baseline}^2`);
+      const trees = await Promise.all(refs.map((ref) => runGit(root, ["rev-parse", "--verify", "--quiet", `${ref}^{tree}`])));
+      const [worktree, index = worktree] = trees;
+      snapshot.worktreeTree = worktree.ok ? worktree.stdout.trim() : undefined;
+      snapshot.indexTree = index.ok ? index.stdout.trim() : undefined;
+      for (const tree of trees) if (tree.error) errors.push(tree.error);
+    } catch (err) { errors.push(err instanceof Error ? err.message : String(err)); }
   }
 
   if (status.ok) {
@@ -345,7 +355,7 @@ export function fingerprintSnapshot(snapshot: WorkspaceSnapshot): GitFingerprint
   if (snapshot.error) throw new Error(snapshot.error);
   if (!snapshot.is_git_repo) return undefined;
   const hash = crypto.createHash("sha256")
-    .update(`${snapshot.head ?? "unborn"}\0${snapshot.baseline ?? ""}\0${snapshot.status ?? ""}`);
+    .update(`${snapshot.head ?? "unborn"}\0${snapshot.worktreeTree ?? ""}\0${snapshot.indexTree ?? ""}\0${snapshot.status ?? ""}`);
   for (const name of Object.keys(snapshot.untracked).sort()) {
     hash.update(JSON.stringify([name, snapshot.untracked[name]]));
   }

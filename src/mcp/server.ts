@@ -57,7 +57,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "1.2.1",
+    version: "1.2.2",
   });
 
   server.tool(
@@ -334,7 +334,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
           args.conversation_id,
         );
         return okResult("jobs" in res
-          ? { ...res, jobs: res.jobs.map((brief) => projectBriefForMcp(brief, args.detail ?? "compact")) }
+          ? { ...res, jobs: res.jobs.map((brief) => projectBriefForMcp(brief, args.detail ?? "compact", { listRow: true })) }
           : projectBriefForMcp(res, args.detail ?? "compact"));
       } catch (err) {
         return errResult(err);

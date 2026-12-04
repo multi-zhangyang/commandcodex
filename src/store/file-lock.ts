@@ -6,54 +6,101 @@ function isDeadState(state: string | undefined): boolean {
   return state === "Z" || state === "X" || state === "x";
 }
 
+let bootId: string | null | undefined;
+
+function readBootId(): string | null {
+  if (bootId === undefined) {
+    try { bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || null; }
+    catch { bootId = null; }
+  }
+  return bootId;
+}
+
+function processStat(pid: number | string): string[] {
+  const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+  const end = stat.lastIndexOf(") ");
+  return end < 0 ? [] : stat.slice(end + 2).split(" ");
+}
+
+function processIdentity(fields: string[]): string | undefined {
+  const startTime = fields[19];
+  const boot = readBootId();
+  return boot && /^\d+$/.test(startTime ?? "") ? `${boot}:${startTime}` : undefined;
+}
+
+export function readProcessIdentity(pid: number | undefined): string | undefined {
+  if (process.platform !== "linux" || !pid || pid <= 0 || !Number.isSafeInteger(pid)) return undefined;
+  try { return processIdentity(processStat(pid)); }
+  catch { return undefined; }
+}
+
+function differentBoot(expectedIdentity: string | undefined): boolean {
+  const boot = expectedIdentity && readBootId();
+  return Boolean(boot && !expectedIdentity!.startsWith(`${boot}:`));
+}
+
 /** EPERM means the process exists but belongs to another user. Linux zombies are treated as dead. */
-export function isProcessAlive(pid: number | undefined): boolean {
+export function isProcessAlive(pid: number | undefined, expectedIdentity?: string): boolean {
   if (!pid || !Number.isSafeInteger(pid)) return false;
+  const linuxPid = pid > 0 && process.platform === "linux";
+  if (linuxPid && differentBoot(expectedIdentity)) return false;
+  let permissionDenied = false;
   try {
     process.kill(pid, 0);
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
+    if ((err as NodeJS.ErrnoException).code !== "EPERM") return false;
+    permissionDenied = true;
   }
-  if (pid > 0 && process.platform === "linux") {
+  if (linuxPid) {
     try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const closeParen = stat.lastIndexOf(")");
-      const state = closeParen >= 0 ? stat[closeParen + 2] : undefined;
-      if (isDeadState(state)) return false;
+      const fields = processStat(pid);
+      if (isDeadState(fields[0])) return false;
+      const identity = expectedIdentity && processIdentity(fields);
+      if (identity && identity !== expectedIdentity) return false;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      if (!permissionDenied && (err as NodeJS.ErrnoException).code === "ENOENT") return false;
     }
   }
   return true;
 }
 
-export function isProcessGroupAlive(pgid: number | undefined): boolean {
+export function isProcessGroupAlive(pgid: number | undefined, expectedIdentity?: string): boolean {
   if (!pgid || !Number.isSafeInteger(pgid) || pgid <= 0) return false;
+  const linux = process.platform === "linux";
+  if (linux && differentBoot(expectedIdentity)) return false;
   try {
     process.kill(-pgid, 0);
   } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
+    if ((err as NodeJS.ErrnoException).code !== "EPERM") return false;
   }
-  if (process.platform !== "linux" || isProcessAlive(pgid)) return true;
+  if (!linux) return true;
+  const leader = expectedIdentity && readProcessIdentity(pgid);
+  const replacementStart = leader && leader !== expectedIdentity ? Number(leader.split(":")[1]) : Infinity;
+  if (replacementStart === Infinity && isProcessAlive(pgid, expectedIdentity)) return true;
+  const expectedStart = expectedIdentity ? Number(expectedIdentity.split(":")[1]) : 0;
 
   let pids: string[];
   try { pids = fs.readdirSync("/proc"); }
-  catch { return true; }
+  catch { return replacementStart === Infinity; }
 
   for (const pid of pids) {
     if (!/^\d+$/.test(pid)) continue;
     try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const closeParen = stat.lastIndexOf(")");
-      if (closeParen < 0) continue;
-      const [state, , group] = stat.slice(closeParen + 2).split(" ", 3);
-      if (Number(group) === pgid && !isDeadState(state)) return true;
+      const fields = processStat(pid);
+      const start = Number(fields[19]);
+      if (Number(fields[2]) === pgid && !isDeadState(fields[0]) && start >= expectedStart && start < replacementStart) return true;
     } catch { /* The process may have exited during the scan. */ }
   }
   return false;
 }
 
-interface Owner { pid: number; worker_pid?: number; token: string }
+interface Owner {
+  pid: number;
+  pid_identity?: string;
+  worker_pid?: number;
+  worker_identity?: string;
+  token: string;
+}
 
 export interface FileLock {
   readonly file: string;
@@ -85,19 +132,20 @@ function makeLockHandle(file: string, owner: Owner): FileLock {
     token: owner.token,
     setWorkerPid(pid) {
       if (readLockOwner(file)?.token !== owner.token) throw new Error(`Lost ownership of ${file}`);
-      writeLockOwner(file, { ...owner, worker_pid: pid });
-      owner.worker_pid = pid;
+      const update = { worker_pid: pid, worker_identity: readProcessIdentity(pid) };
+      writeLockOwner(file, { ...owner, ...update });
+      Object.assign(owner, update);
     },
     transferTo(pid) {
       if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`Invalid transfer pid for ${file}`);
       if (readLockOwner(file)?.token !== owner.token) throw new Error(`Lost ownership of ${file}`);
-      writeLockOwner(file, { ...owner, pid });
-      owner.pid = pid;
+      const update = { pid, pid_identity: readProcessIdentity(pid) };
+      writeLockOwner(file, { ...owner, ...update });
+      Object.assign(owner, update);
     },
     release() {
       if (readLockOwner(file)?.token === owner.token) {
-        try { fs.unlinkSync(file); }
-        catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+        unlinkIfPresent(file);
       }
     },
   };
@@ -109,49 +157,72 @@ export function adoptFileLock(file: string, token: string): FileLock {
   if (!current || current.token !== token) {
     throw new Error(`Cannot adopt lock ${file}: ownership token mismatch`);
   }
-  const owner: Owner = { pid: process.pid, worker_pid: current.worker_pid, token };
+  const owner: Owner = { ...current, pid: process.pid, pid_identity: readProcessIdentity(process.pid) };
   writeLockOwner(file, owner);
   return makeLockHandle(file, owner);
+}
+
+function unlinkIfPresent(file: string): void {
+  try { fs.unlinkSync(file); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+}
+
+function tryCreateLock(file: string, owner: Owner): boolean {
+  let fd: number;
+  try { fd = fs.openSync(file, "wx", 0o600); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "EEXIST") return false;
+    throw err;
+  }
+  try { fs.writeFileSync(fd, JSON.stringify(owner)); }
+  finally { fs.closeSync(fd); }
+  return true;
+}
+
+function isStaleLock(file: string, owner: Owner | undefined): boolean {
+  if (owner) {
+    return Number.isSafeInteger(owner.pid) && !isProcessAlive(owner.pid, owner.pid_identity) &&
+      !isProcessAlive(owner.worker_pid, owner.worker_identity) && !isProcessGroupAlive(owner.worker_pid, owner.worker_identity);
+  }
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  return !stat || Date.now() - stat.mtimeMs > 30_000;
+}
+
+function tryAcquireReclaimGuard(file: string, owner: Owner): boolean {
+  if (tryCreateLock(file, owner)) return true;
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  if (!stat) return tryCreateLock(file, owner);
+  const previous = readLockOwner(file);
+  const deadOwner = previous && Number.isSafeInteger(previous.pid) && !isProcessAlive(previous.pid, previous.pid_identity);
+  if (!deadOwner && Date.now() - stat.mtimeMs <= 5000) return false;
+  const current = fs.statSync(file, { throwIfNoEntry: false });
+  if (current?.ino === stat.ino && current.dev === stat.dev && readLockOwner(file)?.token === previous?.token) unlinkIfPresent(file);
+  return tryCreateLock(file, owner);
 }
 
 /** An exclusive, cross-process lease; live detached workers retain ownership after a crash. */
 export function acquireFileLock(file: string, timeoutMs = 5000): FileLock {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const owner: Owner = { pid: process.pid, token: crypto.randomUUID() };
+  const owner: Owner = { pid: process.pid, pid_identity: readProcessIdentity(process.pid), token: crypto.randomUUID() };
   const deadline = Date.now() + timeoutMs;
+  const reclaimFile = `${file}.reclaim`;
   for (;;) {
-    try {
-      const fd = fs.openSync(file, "wx", 0o600);
-      try { fs.writeFileSync(fd, JSON.stringify(owner)); }
-      finally { fs.closeSync(fd); }
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      const previous = readLockOwner(file);
-      let stale = previous !== undefined && Number.isSafeInteger(previous.pid) &&
-        !isProcessAlive(previous.pid) && !isProcessAlive(previous.worker_pid) &&
-        !isProcessGroupAlive(previous.worker_pid);
-      if (!previous) {
-        try { stale = Date.now() - fs.statSync(file).mtimeMs > 30_000; }
-        catch (readErr) {
-          if ((readErr as NodeJS.ErrnoException).code === "ENOENT") continue;
-          throw readErr;
-        }
-      }
-      if (stale) {
-        // Recheck identity: never intentionally unlink a replacement owner's lease.
+    if (tryCreateLock(file, owner)) return makeLockHandle(file, owner);
+    const previous = readLockOwner(file);
+    if (isStaleLock(file, previous) && tryAcquireReclaimGuard(reclaimFile, owner)) {
+      try {
         const current = readLockOwner(file);
-        if (current?.token === previous?.token) {
-          try { fs.unlinkSync(file); }
-          catch (unlinkErr) { if ((unlinkErr as NodeJS.ErrnoException).code !== "ENOENT") throw unlinkErr; }
+        if (current?.token === previous?.token && isStaleLock(file, current) && readLockOwner(reclaimFile)?.token === owner.token) {
+          unlinkIfPresent(file);
+          if (tryCreateLock(file, owner)) return makeLockHandle(file, owner);
         }
-        continue;
+      } finally {
+        if (readLockOwner(reclaimFile)?.token === owner.token) unlinkIfPresent(reclaimFile);
       }
-      if (Date.now() >= deadline) throw new Error(`Resource is busy (lock: ${file})`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     }
+    if (Date.now() >= deadline) throw new Error(`Resource is busy (lock: ${file})`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
   }
-  return makeLockHandle(file, owner);
 }
 
 export function withFileLock<T>(file: string, action: () => T): T {

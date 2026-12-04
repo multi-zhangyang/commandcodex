@@ -79,9 +79,11 @@ export class GenericExecDriver implements WorkerDriver {
     const stdout = createBoundedLineReader(callbacks.onStdoutLine);
     let exited = false;
     let killTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
     const finish = (exitCode: number | null, signal: string | null, error?: string) => {
       if (exited) return;
       exited = true;
+      clearTimeout(drainTimer);
       if (killTimer) {
         clearTimeout(killTimer);
         killTimer = undefined;
@@ -98,6 +100,15 @@ export class GenericExecDriver implements WorkerDriver {
     child.stderr.on("data", (chunk: string) => callbacks.onStderrChunk(chunk));
     child.on("error", (err: Error) => {
       finish(null, null, `Failed to spawn worker "${this.name}" (${resolved}): ${err.message}`);
+    });
+    child.on("exit", (code, signal) => {
+      if (exited) return;
+      drainTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(code, signal);
+      }, 250);
+      drainTimer.unref();
     });
     child.on("close", (code, signal) => finish(code, signal));
 

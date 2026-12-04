@@ -252,12 +252,12 @@ test("doctor reports wait directory and installed plugin versions without requir
   const f = fixture(t);
   t.mock.method(os, "homedir", () => f.dir);
   const plugin = path.join(f.dir, ".gemini", "config", "plugins", "commandcodex"); fs.mkdirSync(plugin, { recursive: true });
-  fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"1.2.1"}'); fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
+  fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"1.2.2"}'); fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
   let report: Record<string, unknown> = {};
   t.mock.method(console, "log", (line: string) => { report = JSON.parse(line); });
   assert.equal(await runDoctor(f.config, f.registry), 0);
   assert.equal(report.wait_dir, f.config.waitDir); assert.equal(report.wait_dir_writable, true);
-  assert.equal(report.repo_version, "1.2.1"); assert.equal(report.plugin_version_match, true);
+  assert.equal(report.repo_version, "1.2.2"); assert.equal(report.plugin_version_match, true);
   assert.equal(report.plugin_installed, true); assert.equal(report.hooks_file_exists, true); assert.equal(typeof report.agy_ok, "boolean");
   fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"old"}');
   const blocked = path.join(f.dir, "blocked"); fs.writeFileSync(blocked, "file");

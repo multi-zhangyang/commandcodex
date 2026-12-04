@@ -16,7 +16,7 @@ const reviewSchema = z.object({
 /** A malformed or absent verdict never becomes an approval. */
 export function parseReviewResult(fullMessage: string): ReviewResult {
   try {
-    const fences = [...fullMessage.matchAll(/```json\s*\n?([\s\S]*?)```/gi)];
+    const fences = [...fullMessage.matchAll(/^```json[ \t]*\r?\n([\s\S]*?)^```[ \t]*\r?$/gim)];
     const last = fences.at(-1);
     if (last && fullMessage.slice(last.index! + last[0].length).trim()) {
       throw new Error("Expected the review JSON block at the end of the response");

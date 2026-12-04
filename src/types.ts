@@ -39,6 +39,7 @@ export interface ReviewScope {
   head_sha?: string;
   merge_base_sha?: string;
   scope_files?: string[];
+  scope_files_count?: number;
 }
 export interface ConversationUsageStats {
   total_input_tokens: number;
@@ -190,9 +191,12 @@ export interface JobMeta extends TurnEvidence {
   turn_usage?: TokenUsage;
   session_usage?: TokenUsage;
   pid?: number;
+  pid_identity?: string;
   pgid?: number;
   owner_pid?: number;
+  owner_identity?: string;
   runner_pid?: number;
+  runner_identity?: string;
   last_activity_at?: string;
   current_activity?: string;
   logs_truncated?: boolean;
@@ -269,6 +273,7 @@ export interface WorkerRunRequest {
   sessionId?: string;
   model?: string;
   permissionMode: PermissionMode;
+  inheritedCodexConfig?: { sandbox_mode?: string; approval_policy?: string };
   networkAccess?: boolean;
   reasoningEffort?: ReasoningEffort;
   images?: string[];
