@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir } from "../config.js";
+import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir, expandHome } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { isReconnectMessage, JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import {
@@ -83,6 +83,13 @@ export interface DetachedRunnerSpec {
   sessionUsageBaseline?: TokenUsage;
   before?: WorkspaceSnapshot;
   locks: { file: string; token: string }[];
+}
+
+export type BindingView = Omit<SessionBinding, "last_git_files"> & { last_git_files_count: number };
+
+function formatBindingView(binding: SessionBinding): BindingView {
+  const { last_git_files, ...rest } = binding;
+  return { ...rest, last_git_files_count: last_git_files?.length ?? 0 };
 }
 
 function clipLabel(value: string, maxChars: number): string {
@@ -261,7 +268,7 @@ function resolveImagePaths(cwd: string, images?: string[]): string[] | undefined
     if (trimmed.includes("\0") || trimmed.includes(",")) {
       throw new Error(`Invalid image path "${trimmed}": must not contain null bytes or commas`);
     }
-    const candidate = path.resolve(cwd, trimmed);
+    const candidate = path.resolve(cwd, expandHome(trimmed));
     let stat: fs.Stats;
     try {
       stat = fs.statSync(candidate);
@@ -483,7 +490,7 @@ export class JobManager {
         }) };
     }
     if (input.action === "list") {
-      return { bindings: this.bindingStore.list() };
+      return { bindings: this.bindingStore.list().map(formatBindingView) };
     }
 
     const cwd = input.cwd ? this.validateCwd(input.cwd) : undefined;
@@ -496,13 +503,12 @@ export class JobManager {
 
     if (input.action === "get") {
       const binding = this.bindingStore.get(conversationId);
-      const { last_git_files, ...bindingView } = binding ?? {};
       const activeJobId = this.activeByConversation.get(conversationId);
       const all = this.store.queryRuns({ conversationId, limit: Infinity });
       return {
         conversation_id: conversationId,
         bound: Boolean(binding),
-        binding: binding ? { ...bindingView, last_git_files_count: last_git_files?.length ?? 0 } : null,
+        binding: binding ? formatBindingView(binding) : null,
         usage_totals: aggregateConversationUsage(all),
         recent_trend: computeRecentTrend(all),
         active_job_id: activeJobId ?? null,
@@ -603,7 +609,7 @@ export class JobManager {
     conversationId?: string,
   ): JobBrief | {
     conversation_id?: string;
-    binding: SessionBinding | null;
+    binding: BindingView | null;
     active_job_id: string | null;
     jobs: JobBrief[];
   } {
@@ -634,7 +640,7 @@ export class JobManager {
     });
     return {
       conversation_id: trimmedConv,
-      binding,
+      binding: binding ? formatBindingView(binding) : null,
       active_job_id: activeJobId,
       jobs,
     };
@@ -652,7 +658,7 @@ export class JobManager {
       if (meta.status === "running") {
         if (meta.runner_pid && isProcessAlive(meta.runner_pid)) {
           try { process.kill(meta.runner_pid, "SIGTERM"); } catch { /* Runner may have exited. */ }
-          const graceDeadline = Date.now() + 2500;
+          const graceDeadline = Date.now() + 3500;
           while (Date.now() < graceDeadline) {
             const latest = this.store.getMeta(resolvedJobId);
             if (latest && latest.status !== "running" && !isProcessAlive(meta.runner_pid)) {
@@ -877,6 +883,20 @@ export class JobManager {
         meta.current_activity = "interrupted";
         const brief = this.briefFromStoredMeta(meta, true);
         if (brief.session_id && !meta.session_id) meta.session_id = brief.session_id;
+        if (brief.last_message_truncated) {
+          const recovered = this.recoverLogDiagnostics(meta.job_id, true);
+          if (recovered.lastMessage) {
+            try {
+              this.store.writeLastMessage(meta.job_id, recovered.lastMessage);
+              const filePath = this.store.artifactPath(meta.job_id, "last-message.md");
+              brief.last_message_file = filePath;
+              brief.hint = [
+                brief.hint,
+                `last_message truncated; full reply saved at ${filePath} (or call worker_inspect(job_id, section='last_message')).`,
+              ].filter(Boolean).join("\n");
+            } catch { /* Best-effort partial reply persistence during crash recovery. */ }
+          }
+        }
         if (meta.kind === "send" && meta.conversation_id && meta.session_id) {
           try {
             this.bindingStore.update(meta.conversation_id, (binding) => binding.session_id === meta.session_id
@@ -1105,7 +1125,7 @@ export class JobManager {
   }
 
   private validateCwd(rawCwd: string): string {
-    const resolved = path.resolve(rawCwd);
+    const resolved = path.resolve(expandHome(rawCwd));
     if (!fs.existsSync(resolved)) {
       throw new Error(`Working directory does not exist: ${resolved}`);
     }
@@ -1216,6 +1236,10 @@ export class JobManager {
       }
     } catch (err) {
       for (const lock of locks) lock.release();
+      if (err instanceof Error && err.message.startsWith("Resource is busy")) {
+        this.reconcileOrphans(true);
+        this.assertNotBusy(params.conversationId, workspace);
+      }
       throw err;
     }
     // Reserve synchronously, before snapshotting, resume drift checks, or spawning.
@@ -1810,76 +1834,119 @@ export class JobManager {
 
   /** Execute a previously prepared job inside a detached per-job runner process. */
   async runDetachedJob(spec: DetachedRunnerSpec): Promise<void> {
-    const meta = this.store.getMeta(spec.jobId);
-    if (!meta) throw new Error(`Detached job "${spec.jobId}" metadata not found`);
-    const prompt = fs.readFileSync(this.store.artifactPath(spec.jobId, "prompt.md"), "utf8");
-    const driver = this.registry.get(spec.worker);
-    const locks = spec.locks.map(({ file, token }) => adoptFileLock(file, token));
-
-    meta.owner_pid = process.pid;
-    meta.runner_pid = process.pid;
-    meta.updated_at = new Date().toISOString();
-    this.store.writeMeta(meta);
-
-    const active = this.createActiveJob({
-      meta,
-      driver,
-      locks,
-      timeoutSec: spec.timeoutSeconds,
-      persistBinding: spec.persistBinding,
-      resumedSession: spec.resume,
-      networkAccess: spec.networkAccess,
-      sessionUsageBaseline: spec.sessionUsageBaseline,
-      existingCreatedAt: spec.existingCreatedAt,
-      structuredReview: spec.structuredReview,
-      before: spec.before,
-    });
-    this.activeJobs.set(spec.jobId, active);
-    this.activeByCwd.set(spec.workspaceRoot, spec.jobId);
-    this.activeByConversation.set(spec.conversationId, spec.jobId);
-    this.waitBridge.writeRunning(meta);
-
-    const onCancelSignal = () => {
-      if (active.settled) return;
-      active.pendingTerminalStatus = "cancelled";
-      active.pendingTerminalError = "Cancelled by supervisor";
-      this.scheduleGroupCleanup(spec.jobId, active.handle, 3200);
-      active.handle.cancel();
-    };
-    process.on("SIGTERM", onCancelSignal);
-    process.on("SIGINT", onCancelSignal);
+    const adoptedLocks: FileLock[] = [];
+    let meta: JobMeta | undefined;
     try {
+      meta = this.store.getMeta(spec.jobId);
+      if (!meta) throw new Error(`Detached job "${spec.jobId}" metadata not found`);
+      const prompt = fs.readFileSync(this.store.artifactPath(spec.jobId, "prompt.md"), "utf8");
+      const driver = this.registry.get(spec.worker);
+      for (const { file, token } of spec.locks) {
+        adoptedLocks.push(adoptFileLock(file, token));
+      }
+
+      meta.owner_pid = process.pid;
+      meta.runner_pid = process.pid;
+      meta.updated_at = new Date().toISOString();
+      this.store.writeMeta(meta);
+
+      const active = this.createActiveJob({
+        meta,
+        driver,
+        locks: adoptedLocks,
+        timeoutSec: spec.timeoutSeconds,
+        persistBinding: spec.persistBinding,
+        resumedSession: spec.resume,
+        networkAccess: spec.networkAccess,
+        sessionUsageBaseline: spec.sessionUsageBaseline,
+        existingCreatedAt: spec.existingCreatedAt,
+        structuredReview: spec.structuredReview,
+        before: spec.before,
+      });
+      this.activeJobs.set(spec.jobId, active);
+      this.activeByCwd.set(spec.workspaceRoot, spec.jobId);
+      this.activeByConversation.set(spec.conversationId, spec.jobId);
+      this.waitBridge.writeRunning(meta);
+
+      const onCancelSignal = () => {
+        if (active.settled) return;
+        active.pendingTerminalStatus = "cancelled";
+        active.pendingTerminalError = "Cancelled by supervisor";
+        this.scheduleGroupCleanup(spec.jobId, active.handle, 1700);
+        active.handle.cancel(1500);
+      };
+      process.on("SIGTERM", onCancelSignal);
+      process.on("SIGINT", onCancelSignal);
       try {
-        this.startDriverForActive(active, {
-          jobId: spec.jobId,
-          kind: spec.kind,
-          resume: spec.resume,
-          cwd: spec.cwd,
-          prompt,
-          sessionId: spec.sessionId,
-          model: spec.model,
-          reasoningEffort: spec.reasoningEffort,
-          permissionMode: spec.permissionMode,
-          networkAccess: spec.networkAccess,
-          images: spec.images,
-          extraArgs: spec.extraArgs,
-        });
-      } catch (err) {
-        await this.finalizeJob(active, {
-          exitCode: null,
-          signal: null,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        if (active.pendingTerminalStatus) {
+          await this.finalizeJob(active, { exitCode: null, signal: null });
+        } else {
+          try {
+            this.startDriverForActive(active, {
+              jobId: spec.jobId,
+              kind: spec.kind,
+              resume: spec.resume,
+              cwd: spec.cwd,
+              prompt,
+              sessionId: spec.sessionId,
+              model: spec.model,
+              reasoningEffort: spec.reasoningEffort,
+              permissionMode: spec.permissionMode,
+              networkAccess: spec.networkAccess,
+              images: spec.images,
+              extraArgs: spec.extraArgs,
+            });
+          } catch (err) {
+            await this.finalizeJob(active, {
+              exitCode: null,
+              signal: null,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+        await active.completionPromise;
+      } finally {
+        process.off("SIGTERM", onCancelSignal);
+        process.off("SIGINT", onCancelSignal);
+        for (const [id, entry] of this.pendingGroupCleanup.entries()) {
+          clearTimeout(entry.timer);
+          this.pendingGroupCleanup.delete(id);
+        }
+        this.waitBridge.close();
       }
-      await active.completionPromise;
-    } finally {
-      process.off("SIGTERM", onCancelSignal);
-      process.off("SIGINT", onCancelSignal);
-      for (const [id, entry] of this.pendingGroupCleanup.entries()) {
-        clearTimeout(entry.timer);
-        this.pendingGroupCleanup.delete(id);
+    } catch (err) {
+      // If bootstrap fails before ActiveJob takes over, flush stderr, locks, summary,
+      // and wait-bridge BEFORE flipping meta.json so waiters observe fully settled state.
+      if (!this.activeJobs.has(spec.jobId)) {
+        const stack = err instanceof Error ? err.stack ?? err.message : String(err);
+        try { fs.writeSync(2, `${stack}\n`); } catch {}
+        for (const lock of adoptedLocks) {
+          try { lock.release(); } catch { /* Best-effort release. */ }
+        }
+        for (const { file, token } of spec.locks) {
+          if (adoptedLocks.some((l) => l.file === file)) continue;
+          try { adoptFileLock(file, token).release(); } catch { /* Already released or owned elsewhere. */ }
+        }
+        const currentMeta = meta ?? this.store.getMeta(spec.jobId);
+        if (currentMeta && currentMeta.status === "running") {
+          const message = err instanceof Error ? err.message : String(err);
+          currentMeta.status = "failed";
+          currentMeta.finished_at = new Date().toISOString();
+          currentMeta.updated_at = currentMeta.finished_at;
+          currentMeta.duration_ms = Math.max(0, Date.now() - Date.parse(currentMeta.created_at));
+          currentMeta.error = message;
+          const brief = this.briefFromStoredMeta(currentMeta, true);
+          try { this.store.writeSummary(spec.jobId, brief); } catch {}
+          try { this.store.writeMeta(currentMeta); } catch {}
+          this.waitBridge.writeTerminal(brief);
+          this.waitBridge.close();
+        } else {
+          this.waitBridge.close();
+        }
+        process.exitCode = 1;
+        return;
       }
-      this.waitBridge.close();
+      throw err;
     }
   }
 
@@ -2089,8 +2156,8 @@ export class JobManager {
         }
         const snapshotErrors = [active.before?.error, after.error].filter(Boolean);
         if (snapshotErrors.length) gitEvidence.error = [gitEvidence.error, ...snapshotErrors].filter(Boolean).join("; ");
-        if (active.persistBinding && active.meta.session_id && !after.error) {
-          try { this.persistBindingRecord(active, fingerprintSnapshot(after)); }
+        if (active.persistBinding && active.meta.session_id) {
+          try { this.persistBindingRecord(active, after.error ? undefined : fingerprintSnapshot(after)); }
           catch (err) { artifactErrors.push(`persistBinding failed: ${err instanceof Error ? err.message : String(err)}`); }
         }
         const boundedDiffStat = truncateHead(

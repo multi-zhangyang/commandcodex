@@ -78,9 +78,14 @@ export class GenericExecDriver implements WorkerDriver {
 
     const stdout = createBoundedLineReader(callbacks.onStdoutLine);
     let exited = false;
+    let killTimer: NodeJS.Timeout | undefined;
     const finish = (exitCode: number | null, signal: string | null, error?: string) => {
       if (exited) return;
       exited = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
       stdout.flush();
       callbacks.onExit({ exitCode, signal, error });
     };
@@ -101,7 +106,6 @@ export class GenericExecDriver implements WorkerDriver {
     });
     child.stdin.end(req.prompt);
 
-    let killTimer: NodeJS.Timeout | undefined;
     return {
       pid: child.pid,
       cancel: (graceMs?: number) => {

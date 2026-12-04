@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const expand = (value) => value === "~" ? os.homedir()
   : value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
@@ -17,13 +18,32 @@ function defaultWaitDir() {
   );
 }
 
+function loadPluginMcpEnv() {
+  try {
+    const cfgPath = fileURLToPath(new URL("../mcp_config.json", import.meta.url));
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    const env = parsed?.mcpServers?.commandcodex?.env;
+    return env && typeof env === "object" && !Array.isArray(env) ? env : {};
+  } catch {
+    return {};
+  }
+}
+
+function readEnv(name, fallbackEnv) {
+  const direct = process.env[name]?.trim();
+  if (direct) return direct;
+  const fromCfg = typeof fallbackEnv[name] === "string" ? fallbackEnv[name].trim() : "";
+  return fromCfg || undefined;
+}
+
 function restoreNotice() {
   try {
     const input = JSON.parse(fs.readFileSync(0, "utf8"));
     const conversationId = typeof input?.conversationId === "string" ? input.conversationId.trim() : "";
     if (!conversationId) return {};
-    const stateDir = expand(process.env.COMMANDCODEX_HOME?.trim() || "~/.commandcodex");
-    const file = expand(process.env.COMMANDCODEX_BINDINGS_FILE?.trim() || path.join(stateDir, "bindings.json"));
+    const mcpEnv = loadPluginMcpEnv();
+    const stateDir = expand(readEnv("COMMANDCODEX_HOME", mcpEnv) || "~/.commandcodex");
+    const file = expand(readEnv("COMMANDCODEX_BINDINGS_FILE", mcpEnv) || path.join(stateDir, "bindings.json"));
     const bindings = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!bindings || typeof bindings !== "object" || !Object.hasOwn(bindings, conversationId)) return {};
     const binding = bindings[conversationId];
@@ -33,13 +53,13 @@ function restoreNotice() {
     const extraLines = [];
     if (typeof jobId === "string" && jobId && path.basename(jobId) === jobId && jobId !== "." && jobId !== "..") {
       try {
-        const runs = expand(process.env.COMMANDCODEX_RUNS_DIR?.trim() || path.join(stateDir, "runs"));
+        const runs = expand(readEnv("COMMANDCODEX_RUNS_DIR", mcpEnv) || path.join(stateDir, "runs"));
         const jobDir = path.join(runs, jobId);
         const meta = JSON.parse(fs.readFileSync(path.join(jobDir, "meta.json"), "utf8"));
         if (meta.conversation_id === conversationId) {
           lastJob = ` (${meta.kind}, ${meta.status})`;
           if (meta.status === "running") {
-            const waitDir = expand(process.env.COMMANDCODEX_WAIT_DIR?.trim() || defaultWaitDir());
+            const waitDir = expand(readEnv("COMMANDCODEX_WAIT_DIR", mcpEnv) || defaultWaitDir());
             const waitScript = path.join(waitDir, "wait.mjs");
             const waitRecord = path.join(waitDir, "jobs", `${jobId}.json`);
             const act = typeof meta.current_activity === "string" && meta.current_activity.trim()

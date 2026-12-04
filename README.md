@@ -1,4 +1,4 @@
-# commandcodex 1.2.0
+# commandcodex 1.2.1
 
 Antigravity ⇄ Codex CLI，1:1 持久结对。AGY 负责需求、架构与验收，Codex 负责实现和测试。
 适配层只调用 `codex exec --json` / `codex exec resume --json`，不运行代理群或远程任务服务。

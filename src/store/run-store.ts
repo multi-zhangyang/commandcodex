@@ -266,14 +266,31 @@ export class RunStore {
     return path.join(this.runDir(jobId), file);
   }
 
+  private maxRecordedSequence(): number {
+    if (!fs.existsSync(this.runsDir)) return 0;
+    let max = 0;
+    for (const entry of fs.readdirSync(this.runsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+      const seq = this.getMeta(entry.name)?.timeline_sequence;
+      if (typeof seq === "number" && Number.isSafeInteger(seq) && seq > max) max = seq;
+    }
+    return max;
+  }
+
   createRun(meta: JobMeta, prompt: string): void {
     this.ensureReady();
     meta.timeline_sequence = withFileLock(path.join(this.runsDir, ".sequence.lock"), () => {
       const file = path.join(this.runsDir, ".sequence");
       let previous = 0;
       try {
-        previous = Number(fs.readFileSync(file, "utf8"));
-        if (!Number.isSafeInteger(previous) || previous < 0) throw new Error("Invalid timeline sequence");
+        const raw = fs.readFileSync(file, "utf8").trim();
+        const parsed = raw ? Number(raw) : Number.NaN;
+        if (!Number.isSafeInteger(parsed) || parsed < 0) {
+          console.error(`[commandcodex] Recovering corrupt timeline sequence file (${file})`);
+          previous = this.maxRecordedSequence();
+        } else {
+          previous = parsed;
+        }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }

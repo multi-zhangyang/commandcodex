@@ -81,6 +81,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd !== "_runner" && cmd !== "mcp" && args.slice(1).some((a) => a === "--help" || a === "-h")) {
+    printHelp();
+    return;
+  }
+
   if (cmd === "watch") {
     const parsed = parseArgs({ args: args.slice(1), allowPositionals: true,
       options: { once: { type: "boolean" }, bell: { type: "boolean" }, conversation: { type: "string" } } });
@@ -136,11 +141,12 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "list") {
-    const limit = args[1] ? Number.parseInt(args[1], 10) : 20;
-    const code = runList(
-      config,
-      Number.isFinite(limit) && limit > 0 ? limit : 20,
-    );
+    if (args.length > 2) throw new Error("Usage: commandcodex list [limit]");
+    const limit = args[1] === undefined ? 20 : Number(args[1]);
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new Error("list requires a positive integer limit");
+    }
+    const code = runList(config, limit);
     process.exitCode = code;
     return;
   }

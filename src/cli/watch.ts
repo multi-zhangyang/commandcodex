@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
+import { resolveGitRootSync } from "../git/inspector.js";
 import { activityFields } from "../jobs/activity.js";
 import { buildAugmentedEnv, defaultWaitDir, expandHome } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
@@ -231,6 +232,7 @@ export async function runWatch(
           const hud = formatWatchHud(current.meta, totals);
           if (hud !== current.hud) { current.hud = hud; log(color(ANSI.cyan, hud, useColor)); }
           if (terminal) {
+            drain();
             printEvents(current.parser.push(current.decoder.end()));
             printEvents(current.parser.flush());
             clearStatus();
@@ -326,14 +328,21 @@ export function runGc(
   for (const b of bindings) {
     if (b.last_job_id) protectedIds.add(b.last_job_id);
     if (b.latest_job_id) protectedIds.add(b.latest_job_id);
+    if (b.last_session_turn_job_id) protectedIds.add(b.last_session_turn_job_id);
+    if (b.last_session_usage_job_id) protectedIds.add(b.last_session_usage_job_id);
   }
 
   const entries: Array<{ id: string; sortMs: number; seq: number; protected: boolean }> = [];
   for (const dirent of fs.readdirSync(config.runsDir, { withFileTypes: true })) {
     if (!dirent.isDirectory()) continue;
     const id = dirent.name;
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(path.join(config.runsDir, id)); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw err;
+    }
     const meta = store.getMeta(id);
-    const stat = fs.lstatSync(path.join(config.runsDir, id));
     const parsed = meta?.created_at ? Date.parse(meta.created_at) : Number.NaN;
     const sortMs = Number.isFinite(parsed) ? parsed : stat.mtimeMs;
     const isProtected = protectedIds.has(id) || meta?.status === "running";
@@ -391,8 +400,10 @@ export function runTakeover(config: AppConfig, explicitJobId?: string, conversat
   const binding = conversationId ? bindings.get(conversationId) : meta?.conversation_id ? bindings.get(meta.conversation_id) : undefined;
   const target = explicitJobId ? meta : binding ?? meta;
   if (!target?.session_id) { console.error("No paired worker session found for takeover"); return 1; }
+  const targetRoot = ("workspace_root" in target ? target.workspace_root : undefined) ?? resolveGitRootSync(target.cwd);
   const running = store.listRuns(Infinity).find((job) => job.status === "running" &&
     (job.job_id === meta?.job_id || job.cwd === target.cwd ||
+      (targetRoot && (job.workspace_root ?? resolveGitRootSync(job.cwd)) === targetRoot) ||
       (job.worker === target.worker && job.session_id === target.session_id)));
   if (running) {
     console.error(`Job ${running.job_id} is still running. Wait with worker_wait or cancel with worker_cancel before takeover; no second worker was started.`);
@@ -494,7 +505,7 @@ function inspectCodexConfig(env: NodeJS.ProcessEnv): {
   }
   const values: Record<string, string> = {};
   try {
-    const raw = fs.readFileSync(configPath, "utf8");
+    const raw = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "");
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (!trimmed || trimmed.startsWith("#")) continue;
@@ -535,12 +546,27 @@ export async function runDoctor(
   } catch { /* Report unavailable directories without failing diagnostics. */ }
   const pluginDir = path.join(os.homedir(), ".gemini", "config", "plugins", "commandcodex");
   const pluginFile = path.join(pluginDir, "plugin.json");
+  const mcpConfigFile = path.join(pluginDir, "mcp_config.json");
   let repoVersion: string | null = null;
   let pluginVersion: string | null = null;
+  let mcpEntrypoint: string | null = null;
+  let mcpEntrypointExists: boolean | null = null;
+  let installedMcpEnv: Record<string, string> | null = null;
   for (const relative of ["../../package.json", "../../../package.json"]) {
     try { repoVersion = JSON.parse(fs.readFileSync(new URL(relative, import.meta.url), "utf8")).version ?? null; break; } catch {}
   }
   try { pluginVersion = JSON.parse(fs.readFileSync(pluginFile, "utf8")).version ?? null; } catch {}
+  try {
+    const mcpCfg = JSON.parse(fs.readFileSync(mcpConfigFile, "utf8"));
+    const srv = mcpCfg?.mcpServers?.commandcodex;
+    if (Array.isArray(srv?.args) && typeof srv.args[0] === "string") {
+      mcpEntrypoint = srv.args[0];
+      mcpEntrypointExists = fs.existsSync(srv.args[0]);
+    }
+    if (srv?.env && typeof srv.env === "object" && !Array.isArray(srv.env)) {
+      installedMcpEnv = srv.env as Record<string, string>;
+    }
+  } catch {}
 
   let agyVersion = "not found";
   let agyOk = false;
@@ -570,6 +596,9 @@ export async function runDoctor(
     plugin_installed: fs.existsSync(pluginFile),
     plugin_version: pluginVersion,
     plugin_version_match: pluginVersion !== null && pluginVersion === repoVersion,
+    mcp_entrypoint: mcpEntrypoint,
+    mcp_entrypoint_exists: mcpEntrypointExists,
+    installed_mcp_env: installedMcpEnv,
     hooks_file_exists: fs.existsSync(path.join(pluginDir, "hooks.json")),
     agy_ok: agyOk,
     bindings_file: config.bindingsFile,

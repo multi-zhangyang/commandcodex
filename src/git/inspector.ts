@@ -11,7 +11,7 @@ const execFileAsync = promisify(execFile);
 async function runGit(cwd: string, args: string[], allowedExitCodes: number[] = [0]) {
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
-      cwd, timeout: 5000, maxBuffer: 16 * 1024 * 1024,
+      cwd, timeout: 15000, maxBuffer: 16 * 1024 * 1024,
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     });
     return { ok: true, stdout, stderr, error: undefined as string | undefined };
@@ -234,7 +234,7 @@ export async function collectTouchedIgnoredFiles(
   if (!candidates.size) return { ignored: [], outsideRepo: [...outsideRepo].sort() };
   return new Promise((resolve) => {
     const child = execFile("git", ["check-ignore", "-z", "--stdin"], {
-      cwd: root, timeout: 5000, maxBuffer: 16 * 1024 * 1024,
+      cwd: root, timeout: 15000, maxBuffer: 16 * 1024 * 1024,
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     }, (err, stdout, stderr) => {
       resolve({
@@ -243,7 +243,10 @@ export async function collectTouchedIgnoredFiles(
         error: err && err.code !== 1 ? `git check-ignore: ${stderr.trim() || err.message}` : undefined,
       });
     });
-    child.stdin!.on("error", (err: Error) => resolve({ ignored: [], outsideRepo: [...outsideRepo].sort(), error: err.message }));
+    child.stdin!.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EPIPE") return;
+      resolve({ ignored: [], outsideRepo: [...outsideRepo].sort(), error: err.message });
+    });
     child.stdin!.end([...candidates].join("\0") + "\0");
   });
 }
@@ -435,7 +438,7 @@ function runGitDiffStream(
     let bytes = 0;
     let truncated = false;
     let stderr = "";
-    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("Turn diff timed out")); }, 5000);
+    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("Turn diff timed out")); }, 15000);
     child.stdout.on("data", (chunk: Buffer) => {
       if (bytes < maxBytes) {
         const part = chunk.subarray(0, maxBytes - bytes);

@@ -158,8 +158,13 @@ function hasGitAncestor(cwd: string): boolean {
   let current = path.resolve(cwd);
   while (true) {
     const dotGit = path.join(current, ".git");
-    if (fs.existsSync(dotGit) && (fs.statSync(dotGit).isFile() || fs.existsSync(path.join(dotGit, "HEAD")))) {
-      return true;
+    try {
+      const stat = fs.statSync(dotGit);
+      if (stat.isFile() || (stat.isDirectory() && fs.existsSync(path.join(dotGit, "HEAD")))) {
+        return true;
+      }
+    } catch {
+      // Ignore missing or unreadable entries and keep walking up.
     }
     const parent = path.dirname(current);
     if (parent === current) return false;
@@ -277,8 +282,9 @@ export class CodexExecDriver implements WorkerDriver {
 
     const stdout = createBoundedLineReader((line) => {
       if (line.trim().length > 0) callbacks.onStdoutLine(line);
-    });
+    }, 4 * 1024 * 1024);
     let exited = false;
+    let killTimer: NodeJS.Timeout | undefined;
 
     const finish = (
       exitCode: number | null,
@@ -287,6 +293,10 @@ export class CodexExecDriver implements WorkerDriver {
     ): void => {
       if (exited) return;
       exited = true;
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = undefined;
+      }
       stdout.flush();
       callbacks.onExit({ exitCode, signal, error });
     };
@@ -314,8 +324,6 @@ export class CodexExecDriver implements WorkerDriver {
     });
     child.stdin.write(req.prompt);
     child.stdin.end();
-
-    let killTimer: NodeJS.Timeout | undefined;
 
     return {
       pid: child.pid,

@@ -9,9 +9,9 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { runDoctor } from "../src/cli/watch.js";
+import { runDoctor, runGc } from "../src/cli/watch.js";
 import { DEFAULT_EXECUTOR_CHARTER, loadConfig } from "../src/config.js";
-import { buildCodexArgs } from "../src/drivers/codex.js";
+import { buildCodexArgs, CodexExecDriver } from "../src/drivers/codex.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
 import { GenericExecDriver } from "../src/drivers/generic.js";
 import { formatTurnContract, JobManager, projectBriefForMcp, type ReviewInput, type SendInput } from "../src/jobs/manager.js";
@@ -459,6 +459,11 @@ test("detached runner appends a real bootstrap failure to the job stderr artifac
   t.after(() => manager.shutdown(100));
   const failed = await manager.send({ cwd: f.cwd, worker, message: "fail during runner setup", waitSeconds: 5 });
   assert.equal(failed.status, "failed");
+  assert.match(failed.error ?? "", /Unknown worker driver "missing-from-runner-registry"/);
+  const { stdout: waitOut } = await exec(process.execPath, [path.join(f.config.waitDir!, "wait.mjs"), failed.job_id], { timeout: 3000 });
+  const waitBrief = JSON.parse(waitOut);
+  assert.equal(waitBrief.status, "failed");
+  assert.match(waitBrief.error ?? "", /Unknown worker driver "missing-from-runner-registry"/);
   const stderr = fs.readFileSync(f.store.artifactPath(failed.job_id, "stderr.log"), "utf8");
   assert.match(stderr, /^existing stderr\nError: Unknown worker driver "missing-from-runner-registry"/);
 });
@@ -973,14 +978,22 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
   let savedConfig = JSON.parse(fs.readFileSync(installedPath, "utf8")).mcpServers.commandcodex;
   assert.equal(savedConfig.env, undefined);
 
-  // Direct --permission-mode bypass works without extra confirmation flags and persists v1.2 env vars.
+  // Direct --permission-mode bypass works without extra confirmation flags and persists env vars.
   await exec(process.execPath, ["scripts/install-agy.mjs", "--permission-mode", "bypass"], {
-    env: { ...baseEnv, COMMANDCODEX_MAX_BRIEF_CHARS: "5000", COMMANDCODEX_DETACH_JOBS: "true" },
+    env: {
+      ...baseEnv,
+      COMMANDCODEX_MAX_BRIEF_CHARS: "5000",
+      COMMANDCODEX_DETACH_JOBS: "true",
+      COMMANDCODEX_CODEX_BIN: "/custom/codex",
+      COMMANDCODEX_DEFAULT_MODEL: "gpt-6.2-sol",
+    },
   });
   savedConfig = JSON.parse(fs.readFileSync(installedPath, "utf8")).mcpServers.commandcodex;
   assert.equal(savedConfig.env.COMMANDCODEX_PERMISSION_MODE, "bypass");
   assert.equal(savedConfig.env.COMMANDCODEX_MAX_BRIEF_CHARS, "5000");
   assert.equal(savedConfig.env.COMMANDCODEX_DETACH_JOBS, "true");
+  assert.equal(savedConfig.env.COMMANDCODEX_CODEX_BIN, "/custom/codex");
+  assert.equal(savedConfig.env.COMMANDCODEX_DEFAULT_MODEL, "gpt-6.2-sol");
 
   // doctor inspects top-level non-secret keys in ~/.codex/config.toml and ignores nested sections/secrets.
   const codexDir = path.join(f.dir, ".codex");
@@ -1017,4 +1030,132 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
     model_reasoning_effort: "high",
   });
   assert.equal(JSON.stringify(report).includes("super-secret"), false);
+});
+
+test("comprehensive hardening: corrupt sequence recovery, 4MB codex JSONL, tilde paths, compact bindings, cross-process busy, gc refs, and CLI help", async (t) => {
+  const f = fixture(t, { COMMANDCODEX_MAX_BRIEF_CHARS: "500" });
+
+  // 1. Corrupt .sequence recovers cleanly to max recorded sequence + 1 instead of bricking jobs.
+  f.store.ensureReady();
+  const baseNow = new Date().toISOString();
+  const seedMeta: JobMeta = {
+    job_id: "seed-seq", worker: "codex", kind: "send", cwd: f.cwd, status: "completed",
+    permission_mode: "inherit", turn_number: 1, read_only: false, created_at: baseNow, updated_at: baseNow,
+  };
+  f.store.createRun(seedMeta, "seed");
+  const seqBefore = seedMeta.timeline_sequence!;
+  fs.writeFileSync(path.join(f.config.runsDir, ".sequence"), "not-a-number");
+  t.mock.method(console, "error", () => {});
+  const nextMeta: JobMeta = { ...seedMeta, job_id: "after-corrupt" };
+  f.store.createRun(nextMeta, "after");
+  assert.equal(nextMeta.timeline_sequence, seqBefore + 1);
+
+  // 2. CodexExecDriver handles >256KB single-line JSONL event without corrupting JSON.
+  const fakeCodex = path.join(f.dir, "big-codex.mjs");
+  fs.writeFileSync(fakeCodex, `#!/usr/bin/env node
+const big = "X".repeat(350 * 1024);
+process.stdout.write(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: big } }) + "\\n");
+`, { mode: 0o755 });
+  const codexDriver = new CodexExecDriver(fakeCodex);
+  const bigLines: string[] = [];
+  await new Promise<void>((resolve, reject) => {
+    codexDriver.start(
+      { jobId: "big-line", kind: "send", cwd: f.cwd, prompt: "hi", permissionMode: "inherit", extraArgs: [] },
+      {
+        onStdoutLine: (line) => bigLines.push(line),
+        onStderrChunk: () => {},
+        onExit: (res) => res.exitCode === 0 ? resolve() : reject(new Error(res.error ?? `exit ${res.exitCode}`)),
+      },
+    );
+  });
+  assert.equal(bigLines.length, 1);
+  assert.equal(JSON.parse(bigLines[0]).item.text.length, 350 * 1024);
+
+  // 3. Tilde expansion works for cwd and image paths, and status()/session(list) strip last_git_files.
+  const subRepo = path.join(f.dir, "tilde-repo");
+  fs.mkdirSync(subRepo);
+  const shot = path.join(f.dir, "tilde-shot.png");
+  fs.writeFileSync(shot, "png");
+  t.mock.method(os, "homedir", () => f.dir);
+  const tildeJob = await f.manager.send({
+    cwd: "~/tilde-repo",
+    conversationId: "tilde-pair",
+    message: "look at image",
+    images: ["~/tilde-shot.png"],
+  });
+  f.emit(tildeJob, { type: "thread.started", thread_id: "sess-tilde" });
+  await f.finish(tildeJob);
+  assert.equal(f.requests.at(-1)?.cwd, fs.realpathSync.native(subRepo));
+  assert.deepEqual(f.requests.at(-1)?.images, [fs.realpathSync.native(shot)]);
+
+  const savedBinding = f.bindings.get("tilde-pair")!;
+  f.bindings.set({
+    ...savedBinding,
+    last_git_files: ["a.ts", "b.ts", "c.ts"],
+    last_session_turn_job_id: "after-corrupt",
+    last_session_usage_job_id: "seed-seq",
+  });
+  const statusView = f.manager.status(undefined, 5, "tilde-pair") as unknown as { binding: Record<string, unknown> };
+  assert.equal(statusView.binding.last_git_files, undefined);
+  assert.equal(statusView.binding.last_git_files_count, 3);
+  const listView = f.manager.session({ action: "list" }) as { bindings: Record<string, unknown>[] };
+  assert.equal(listView.bindings[0].last_git_files, undefined);
+  assert.equal(listView.bindings[0].last_git_files_count, 3);
+
+  // 4. Orphan crash recovery persists last-message.md + last_message_file when partial reply exceeds maxBriefChars.
+  const longJob = await f.manager.send({ cwd: f.cwd, conversationId: "crash-msg", message: "big partial" });
+  const longText = `${"Line of output\n".repeat(80)}`;
+  f.emit(longJob, { type: "item.completed", item: { type: "agent_message", text: longText } });
+  const crashMeta = f.store.getMeta(longJob.job_id)!;
+  await f.manager.cancel(longJob.job_id);
+  f.store.writeMeta({ ...crashMeta, status: "running", owner_pid: undefined, pid: undefined, pgid: undefined });
+  fs.rmSync(f.store.artifactPath(longJob.job_id, "summary.json"), { force: true });
+  fs.rmSync(f.store.artifactPath(longJob.job_id, "last-message.md"), { force: true });
+  const recovered = new JobManager(f.config, f.store, new BindingStore(f.config.bindingsFile), f.registry);
+  t.after(() => recovered.shutdown(100));
+  const crashedBrief = recovered.status(longJob.job_id) as JobBrief;
+  assert.equal(crashedBrief.last_message_truncated, true);
+  assert.equal(crashedBrief.last_message_file, f.store.artifactPath(longJob.job_id, "last-message.md"));
+  assert.equal(fs.readFileSync(crashedBrief.last_message_file!, "utf8"), longText);
+
+  // 5. Cross-process slot contention discovers the live job and reports actionable await_command.
+  const peer = new JobManager(f.config, f.store, new BindingStore(f.config.bindingsFile), f.registry);
+  t.after(() => peer.shutdown(100));
+  const activeJob = await f.manager.send({ cwd: f.cwd, conversationId: "busy-pair", message: "hold slot" });
+  await assert.rejects(
+    peer.send({ cwd: f.cwd, conversationId: "other-pair", message: "contend" }),
+    new RegExp(`already has an active turn running \\(job: ${activeJob.job_id}\\).*await_command:`),
+  );
+  await f.finish(activeJob);
+
+  // 6. gc protects last_session_turn_job_id and last_session_usage_job_id.
+  t.mock.method(console, "log", () => {});
+  assert.equal(runGc(f.config, { keep: 0 }), 0);
+  assert.equal(fs.existsSync(f.store.runDir("seed-seq")), true);
+  assert.equal(fs.existsSync(f.store.runDir("after-corrupt")), true);
+
+  // 7. CLI subcommand --help exits 0 cleanly and invalid list arg exits non-zero.
+  for (const sub of ["watch", "history", "gc", "takeover", "list", "diff", "doctor"]) {
+    const res = await exec(process.execPath, ["dist/index.js", sub, "--help"]);
+    assert.match(res.stderr, /Usage:/);
+  }
+  await assert.rejects(exec(process.execPath, ["dist/index.js", "list", "not-a-number"]));
+
+  // 8. SessionStart falls back to ../mcp_config.json env when process.env lacks COMMANDCODEX_HOME.
+  const stagedPlugin = path.join(f.dir, "staged-plugin");
+  fs.mkdirSync(path.join(stagedPlugin, "hooks"), { recursive: true });
+  fs.copyFileSync(path.resolve("plugin/hooks/session-start.mjs"), path.join(stagedPlugin, "hooks", "session-start.mjs"));
+  fs.writeFileSync(path.join(stagedPlugin, "mcp_config.json"), JSON.stringify({
+    mcpServers: { commandcodex: { command: process.execPath, args: ["dist/index.js", "mcp"], env: { COMMANDCODEX_HOME: f.dir } } },
+  }));
+  const hookOut = await new Promise<string>((resolve, reject) => {
+    const child = spawn(process.execPath, [path.join(stagedPlugin, "hooks", "session-start.mjs")], {
+      env: { ...process.env, COMMANDCODEX_HOME: "", COMMANDCODEX_BINDINGS_FILE: "", COMMANDCODEX_RUNS_DIR: "", COMMANDCODEX_WAIT_DIR: "" },
+    });
+    let out = "";
+    child.stdout.on("data", (d) => { out += d; });
+    child.on("close", (code) => code === 0 ? resolve(out) : reject(new Error(`exit ${code}`)));
+    child.stdin.end(JSON.stringify({ conversationId: "tilde-pair" }));
+  });
+  assert.match(JSON.parse(hookOut).injectSteps[0].systemMessage.systemMessage, /sess-tilde/);
 });

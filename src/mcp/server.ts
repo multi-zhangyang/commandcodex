@@ -57,7 +57,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "1.2.0",
+    version: "1.2.1",
   });
 
   server.tool(
@@ -83,7 +83,7 @@ export function createMcpServer(jobManager: JobManager): McpServer {
         .describe("Per-turn failure handling: 'report' stops speculative edits and reports concrete root-cause evidence; 'diagnose_and_fix' diagnoses root cause and iteratively fixes within allowed_paths (up to 3 focused attempts)."),
       reasoning_effort: reasoningEffortSchema,
       images: imagesSchema,
-      allowed_paths: z.array(z.string().min(1)).optional().describe("Advisory paths relative to cwd (repo-root-prefixed paths also accepted); unexpected changes are reported without reverting files."),
+      allowed_paths: z.array(z.string().trim().min(1)).optional().describe("Advisory paths relative to cwd (repo-root-prefixed paths also accepted); unexpected changes are reported without reverting files."),
       message: z
         .string()
         .min(1)
