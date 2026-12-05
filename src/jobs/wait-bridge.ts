@@ -51,13 +51,16 @@ const tick = () => {
       const reconnects = record.reconnect_count ?? 0;
       const key = phase + "\\0" + act + "\\0" + reconnects;
       const reconnectText = reconnects > 0 ? " reconnects=" + reconnects : "";
-      const activityAt = Date.parse(record.last_activity_at);
-      const idleSec = Number.isFinite(activityAt) ? Math.max(0, Math.floor((Date.now() - activityAt) / 1000)) : 0;
-      const stallSuffix = !urgent && idleSec >= 600 ? " (idle " + idleSec + "s; possible stall)" : "";
+      const activityAt = typeof record.last_activity_at === "string" ? Date.parse(record.last_activity_at) : NaN;
+      const hasActivity = Number.isFinite(activityAt);
+      const idleSec = hasActivity ? Math.max(0, Math.floor((Date.now() - activityAt) / 1000)) : 0;
+      const idleSuffix = !urgent && hasActivity
+        ? (idleSec >= 600 ? " (idle " + idleSec + "s; possible stall)" : key === lastKey ? " (idle " + idleSec + "s)" : "")
+        : "";
       const line = urgent || key !== lastKey
         ? "[commandcodex] " + elapsedSec + "s phase=" + phase + reconnectText + (act ? " " + act : "")
         : "[hb] " + elapsedSec + "s " + phase + reconnectText;
-      fs.writeSync(2, line + stallSuffix + "\\n");
+      fs.writeSync(2, line + idleSuffix + "\\n");
       lastKey = key;
     }
     checkOwner();

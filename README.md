@@ -1,4 +1,4 @@
-# commandcodex 1.2.2
+# commandcodex 1.2.3
 
 Antigravity ⇄ Codex CLI，1:1 持久结对。AGY 负责需求、架构与验收，Codex 负责实现和测试。
 适配层只调用 `codex exec --json` / `codex exec resume --json`，不运行代理群或远程任务服务。
@@ -39,7 +39,7 @@ send/review 的 `timeout_seconds` 默认 3600，设 0 关闭墙钟限制；`idle
 
 等待脚本位于 POSIX 的 `/tmp/commandcodex-<uid>`；可用 `COMMANDCODEX_WAIT_DIR` 指定双方共享目录。
 它使用文件心跳跨 PID namespace 判断 supervisor 活性，默认无限等待终态；仅手工 `--timeout <正秒数>` 限制等待时间，不取消作业。
-stderr 每 60s 输出去重进度，未变时仅短 `[hb]`；静默满 600s 提示 `possible stall`，提示本身不终止作业。进入 reconnecting/finalizing 时立即显示，活动最多 80 字符；stdout 只输出一次终态 compact JSON。
+stderr 每 60s 输出去重进度，未变时仅短 `[hb]` 并附 `idle Xs` 活性秒数（不泄露 reasoning 内容）；静默满 600s 提示 `possible stall`，提示本身不终止作业。进入 reconnecting/finalizing 时立即显示，活动最多 80 字符；stdout 只输出一次终态 compact JSON。
 退出 0 表示取得终态（结果看 status），1 表示记录缺失/读取错误，2 表示活性丢失，124 表示等待超时、作业可能仍在运行。
 请求期间的 MCP progress 不承担后台唤醒。
 
@@ -61,7 +61,7 @@ send/review/wait/status/cancel 默认 `detail:"compact"`；`"full"` 恢复完整
 inspect 支持 summary、last_message、reasoning、turn_diff、events、stderr、prompt、diff、failed_commands。
 failed_commands 只返回受 max_chars 约束的最近最多十条失败命令及输出尾部，没有重复 content 字段。
 turn_diff 是保存的本轮 patch；diff 是当前工作区实时差异。既有未跟踪文件无前像，patch 会跳过并注释，stat 仅附提示。
-git_evidence 的 `removed_untracked_files` 标记删除原有未跟踪文件，保留在 turn_changed_files 中，但不触发越界告警；`edited_ignored_files` 根据成功编辑事件补报忽略文件并参与 allowed_paths 校验。忽略文件和仓库外路径的内容不进入 turn patch。
+git_evidence 的 `removed_untracked_files` 标记删除原有未跟踪文件，保留在 turn_changed_files 中，但不触发越界告警；`edited_ignored_files` 根据手工编辑事件补报忽略文件并参与 allowed_paths 校验（正常构建生成的 `.gitignore` 产物不触发越界）。忽略文件和仓库外路径的内容不进入 turn patch。若检测到 Codex 使用只读/tmpfs/overlay `bwrap` 包装执行命令，返回体会附带 `warnings: ["isolated_bwrap_run_detected"]` 及核对真实构建产物的 `hint`。
 
 Codex 的 `session_usage` 是会话累计；`turn_usage` 仅在紧邻基线已知时返回本轮增量，超时缺 usage、手工绑定等情况下省略，不减去更早成功轮次的累计值。`usage` 保留原始兼容值。会话汇总取最新累计值，recent_trend 仅采样已知单轮；绑定外部会话的累计包含绑定前用量。
 
@@ -99,7 +99,7 @@ doctor 报告目录可写性、驱动、AGY、已安装插件版本、hooks 及�
 | `COMMANDCODEX_MAX_LOG_BYTES` | 10485760，每个事件/错误日志上限 |
 | `COMMANDCODEX_DEFAULT_MODEL` | 不覆盖 CLI 默认模型 |
 | `COMMANDCODEX_EXTRA_ARGS` | 额外 CLI 参数，推荐 JSON 数组 |
-| `COMMANDCODEX_EXECUTOR_CHARTER` | 首轮执行宪章（严守规格、禁止浅层 undetermined 偷懒、参数边界自检、原生 apply_patch）；off 可关闭 |
+| `COMMANDCODEX_EXECUTOR_CHARTER` | 首轮执行宪章（严守规格、禁止浅层 undetermined 偷懒、参数边界自检、原生 apply_patch、放行构建产物并禁止只读 bwrap 套壳构建）；off 可关闭 |
 | `COMMANDCODEX_BINDINGS_FILE` / `COMMANDCODEX_RUNS_DIR` | 可覆盖 HOME 下的默认位置 |
 
 默认 `permission_mode` 为 `inherit`，直接尊重用户本机 `~/.codex/config.toml`（例如已配好的 full access）；如需在插件侧显式开启 full access，直接传 `--permission-mode bypass` 或 `permission_mode: "bypass"`。
@@ -113,4 +113,9 @@ AGY 负责最终验收：浏览器布局需要 Playwright 加目视检查，依�
 趋势数据表示请求成本而非上下文窗口占用；不会自动重置会话。手工源码编辑使用 apply_patch，不用 Python/Perl 字符串替换。
 
 开发验证：`npm run build && npm run build:test && npm test`。发布打包由 prepack 自动构建。
+
+## 友链
+
+- [LINUX DO](https://linux.do/)
+
 [MIT](LICENSE)

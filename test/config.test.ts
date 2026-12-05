@@ -123,7 +123,9 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   const defaults = loadConfig({});
   assert.equal(defaults.executorCharter, DEFAULT_EXECUTOR_CHARTER);
   assert.match(defaults.executorCharter!, /architect's specified paths and plan/);
-  assert.match(defaults.executorCharter!, /allowed_paths, including gitignored files/);
+  assert.match(defaults.executorCharter!, /allowed_paths, including gitignored local docs\/configs/);
+  assert.match(defaults.executorCharter!, /gitignored build\/test\/cache outputs.*do NOT count as allowed_paths violations/i);
+  assert.match(defaults.executorCharter!, /NEVER wrap builds or tests in read-only bwrap overlays/);
   assert.match(defaults.executorCharter!, /Stop once requested edits and specified verification commands pass/);
   assert.match(defaults.executorCharter!, /No hedging or shallow 'undetermined'/);
   assert.match(defaults.executorCharter!, /Never stop halfway/);

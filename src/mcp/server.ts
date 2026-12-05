@@ -31,9 +31,10 @@ function errResult(err: unknown) {
 const reasoningEffortSchema = z.enum(["low", "medium", "high", "xhigh", "max"]).optional()
   .describe("Optional Codex reasoning effort override; omit by default to inherit ~/.codex/config.toml.");
 const contextPacketSchema = z.object({
-  goal: z.string().optional(), decisions: z.array(z.string()).optional(), constraints: z.array(z.string()).optional(),
+  goal: z.string().optional(), decisions: z.array(z.string()).optional(),
+  constraints: z.array(z.string()).optional().describe("Hard repo/toolchain constraints (e.g. local binaries ./node_modules/.bin/*, writable temp env vars like TMPDIR/ROS_LOG_DIR, banned offline-hanging package managers)."),
   files: z.array(z.string()).optional(), verify_commands: z.array(z.string()).optional(),
-}).optional().describe("Bounded context handoff injected only when creating a fresh worker session.");
+}).optional().describe("Bounded context handoff injected only when creating a fresh worker session; include known local toolchain/env quirks on Turn 1.");
 
 const imagesSchema = z
   .array(z.string().trim().min(1))
@@ -57,7 +58,7 @@ const permissionModeSchema = z
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "1.2.2",
+    version: "1.2.3",
   });
 
   server.tool(

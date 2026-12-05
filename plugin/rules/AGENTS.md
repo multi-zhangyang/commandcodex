@@ -5,8 +5,9 @@
   - **防半途停工（催才动、不催不动）**：明确要求整轮一次性做完所有改动并跑完验证才准结束，禁止中途汇报进度/留 `TODO`/反问“是否继续”；若半途收工直接续聊催完。
   - **防工作留痕与防御膨胀**：明令禁止写废话/解释性/留痕注释（尤其是前端 JSX/TSX/HTML/CSS 里零多余注释）、禁止私加未要求的哈希校验、审计壳子、多余 `try/catch` 与冗余抽象；验收 diff 时顺手清理。
   - **防绕弯打太极（不说重点）**：禁止用“不足以证明”“尚无法保证”“undetermined”等免责废话敷衍；要求结论先行、直说重点，失败或指标异常必须查源码与数据给可证伪根因+量化证据。
-  - **防不听话与表面偷懒**：派工必须事无巨细写清精确文件路径、接口/数据结构、改法与 `allowed_paths`，手工源码编辑要求原生 `apply_patch`；善用 `worker_send` 每轮 `acceptance_criteria`、`verify_commands`、`on_failure`（`diagnose_and_fix` / `report`）钉死闭环，算法/阈值/评分改动要求附 3–5 行 `Self-Audit`。
-  - **防 UI 审美翻车**：严禁放手让 Codex 自由发挥 UI 设计或绕开既有组件/设计 token；UI 任务必须由 AGY 先定精确布局层级、复用组件/类名、断点与对比度，并用 `images` 直传 Playwright 现状截图或设计稿让 Codex 看图施工，改完必须由 AGY 跑 Playwright 截屏目视验收。
+  - **防不听话与表面偷懒**：派工必须事无巨细写清精确文件路径、接口/数据结构、改法与 `allowed_paths`，手工源码编辑要求原生 `apply_patch`；善用 `worker_send` 每轮 `acceptance_criteria`、`verify_commands`、`on_failure`（`diagnose_and_fix` / `report`）钉死闭环，算法/阈值/评分改动要求附 3–5 行 `Self-Audit`。若返回 `warnings: ["isolated_bwrap_run_detected"]`，说明 Codex 在 `bwrap` 只读/tmpfs 覆盖层里跑过命令，宿主机真实构建产物（如 `dist/`）可能未刷新，AGY 必须在真实工作区重跑构建再验收。
+  - **防 UI 审美翻车**：严禁放手让 Codex 自由发挥 UI 设计或绕开既有组件/设计 token；UI 任务必须由 AGY 先定精确布局层级、复用组件/类名、断点与对比度，并用 `images` 直传 Playwright 现状截图或设计稿让 Codex 看图施工，在 `verify_commands` 前置检查 Tabs 互斥/深浅色动态切换/多断点溢出与裁切，改完仍须由 AGY 跑 Playwright 截屏目视验收。
+- **把控波次粒度与环境预设**：单轮聚焦 1–2 个强耦合子目标、4–8 个文件（5–15 分钟甜点），勿把多个松耦合问题硬塞进一轮；≤50 行、1–2 个文件的精准小修或真机联调微调由 AGY 本地直接闭环，不付 Codex 高推理前摇。首轮把本仓库已知的工具链/环境避坑项（本地二进制路径、可写临时目录变量、离线卡死的包管理器等）一次性写入 `context_packet.constraints`。
 - **防 Codex 坏习惯污染 AGY 与代码库**：
   - 不主动把 Codex 的 `reasoning` 和冗长官僚辩解拉入 AGY 主对话，不轻信其主动提出的“防御性加抽象/加校验层”建议（除非有真机故障证据，一律由 AGY 拍板）；
   - 每轮合入前扫一遍 `turn_diff`，清掉废话/留痕注释、多余 `try/catch`、无意义哈希校验或绕开设计系统的硬编码样式，绝不让坏习惯沉淀进 git 成为后续先验。
@@ -14,5 +15,5 @@
 - **全量配置默认继承（零擅自降配）**：`worker_send` 默认**省略 `permission_mode`、`model`、`reasoning_effort`**，完整沿用用户本机 `~/.codex/config.toml` 配置（例如用户配好的 full access、模型与思考强度）；除非用户明确要求覆盖，AGY 不得自作主张降权限或降思考强度。若在 `workspace-write` 开启 `network_access:true`，须知其同时放行一般网络与回环。
 - 中大型任务用 `async:true` 或 `wait_seconds:0` 快速派发，通过 `await_command` 后台完成通知接回结果（操作见 cli-supervisor），不盲设定时器、不快速轮询。`timeout_seconds` 默认 3600（0 关闭墙钟），`idle_timeout_seconds` 默认 0（可显式设 600）。
 - 作业默认以独立进程运行（`COMMANDCODEX_DETACH_JOBS=true`），可跨宿主/MCP 重启存活；重启后按 `SessionStart` 提示的 `await_command`（或 `worker_wait`）无缝接续，异常硬中断会保留 `commands_run`、`recent_activity` 与 `stderr_tail`，且 `turn_number` 单调递增不重复。
-- 默认使用精简工具返回体（`detail:"compact"`，仅省略全仓无关脏文件列表、已完成作业命令明细与 `head_commit` 等冗余元数据，**不压缩任何对话上下文**；摘要上限 4800 字符按段落/行边界切分，全文落盘且被截断时直出 `last_message_file`）；按需再调 `worker_inspect`。`removed_untracked_files` 清理原有未跟踪文件不触发越界，`edited_ignored_files` 补报忽略文件；`turn_usage` 为已知本轮增量，`session_usage` 为会话累计。
+- 默认使用精简工具返回体（`detail:"compact"`，仅省略全仓无关脏文件列表、已完成作业命令明细与 `head_commit` 等冗余元数据，**不压缩任何对话上下文**；摘要上限 4800 字符按段落/行边界切分，全文落盘且被截断时直出 `last_message_file`）；按需再调 `worker_inspect`。`removed_untracked_files` 清理原有未跟踪文件不触发越界，`edited_ignored_files` 补报手工编辑的忽略文件（正常构建生成的 `.gitignore` 产物不触发越界）；`turn_usage` 为已知本轮增量，`session_usage` 为会话累计。
 - 最终通过与否始终由 AGY 按真实运行环境、真实 HTTP/E2E 和真实浏览器视觉截图判定，不轻信纯单测汇报。

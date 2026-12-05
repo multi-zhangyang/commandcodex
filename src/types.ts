@@ -69,6 +69,7 @@ export interface TurnEvidence {
   review_result?: ReviewResult;
   has_turn_diff?: boolean;
   has_reasoning?: boolean;
+  warnings?: string[];
 }
 
 export type JobStatus =

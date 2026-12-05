@@ -300,7 +300,7 @@ fs.statSync = (...args) => { const result = stat(...args); if (String(args[0]).e
   assert.match(lines()[1], /^\[commandcodex\] \d+s phase=thinking reconnects=2 thinking$/);
   publish({ updated_at: new Date().toISOString() });
   await advance(122_000, 3);
-  assert.match(lines()[2], /^\[hb\] \d+s thinking reconnects=2$/);
+  assert.match(lines()[2], /^\[hb\] \d+s thinking reconnects=2 \(idle \d+s\)$/);
   publish({ current_activity: "new activity" });
   await advance(183_000, 4);
   assert.match(lines()[3], /^\[commandcodex\] \d+s phase=thinking reconnects=2 new activity$/);
@@ -315,8 +315,8 @@ fs.statSync = (...args) => { const result = stat(...args); if (String(args[0]).e
   assert.equal(child.exitCode, null); assert.equal(stdout, "");
   publish({ last_activity_at: "invalid" });
   await advance(4_061_000, 8);
-  assert.match(lines()[7], /^\[hb\]/);
-  assert.doesNotMatch(lines()[7], /possible stall/);
+  assert.match(lines()[7], /^\[hb\] \d+s thinking reconnects=2$/);
+  assert.doesNotMatch(lines()[7], /idle|possible stall/);
   bridge.writeTerminal({ ...running, status: "completed", duration_ms: 0, watch_command: "watch",
     artifacts_dir: f.dir, last_message: "done" });
   assert.equal((await closed)[0], 0);
