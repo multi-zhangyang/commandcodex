@@ -15,6 +15,7 @@ export function activityFields(meta: JobMeta, now = Date.now()) {
     permission_mode: meta.permission_mode,
     binding_origin: meta.binding_origin ?? (meta.conversation_id?.startsWith("cwd:") ? "cwd" : "conversation"),
     timeline_sequence: meta.timeline_sequence,
+    model: meta.model,
     reasoning_effort: meta.reasoning_effort,
     allowed_paths: meta.allowed_paths,
     turn_baseline_ref: meta.turn_baseline_ref,

@@ -83,12 +83,12 @@ fs.statSync = (...args) => { const result = stat(...args); if (String(args[0]).e
   await delay(100);
   for (let i = 0; i < 6; i++) { bridge.writeRunning({ ...base, phase: i % 2 ? undefined : "executing", current_activity: `command-${i}` }); await delay(20); }
   assert.equal(stderr, ""); assert.equal(stdout, "");
-  bridge.writeRunning({ ...base, current_activity: "x".repeat(120) });
+  bridge.writeRunning({ ...base, current_activity: "x".repeat(150) });
   await delay(50);
   fs.writeFileSync(clockFile, "61000");
-  bridge.writeRunning({ ...base, current_activity: "x".repeat(120) });
+  bridge.writeRunning({ ...base, current_activity: "x".repeat(150) });
   await until(1);
-  assert.match(lines()[0], new RegExp("phase=executing " + "x".repeat(80) + "$"));
+  assert.match(lines()[0], new RegExp("phase=executing " + "x".repeat(120) + "$"));
   assert.doesNotMatch(lines()[0], /reconnects=0/);
   bridge.writeRunning({ ...base, phase: "reconnecting", current_activity: "network retry" });
   await until(2); assert.match(lines()[1], /phase=reconnecting/);

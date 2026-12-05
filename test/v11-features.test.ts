@@ -13,6 +13,7 @@ import { runWatch } from "../src/cli/watch.js";
 import { CodexExecDriver } from "../src/drivers/codex.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
 import { JsonlStreamParser } from "../src/drivers/jsonl-parser.js";
+import { shellQuote } from "../src/drivers/shell-quote.js";
 import { collectRemovedUntrackedFiles, collectTouchedIgnoredFiles, collectTurnChangedFiles,
   collectTurnDiffStat, collectTurnPatch, collectWorkspaceSnapshot } from "../src/git/inspector.js";
 import { JobManager, projectBriefForMcp, type ReviewInput, type SendInput } from "../src/jobs/manager.js";
@@ -166,11 +167,11 @@ test("async send and review override explicit and default synchronous waits", { 
   f.config.defaultWaitSeconds = 55;
   const timers = t.mock.method(globalThis, "setTimeout");
   const job = await f.manager.send({ cwd: f.cwd, message: "large task", async: true, waitSeconds: 55 });
-  assert.equal(job.status, "running"); assert.match(job.await_command!, /^node /);
+  assert.equal(job.status, "running"); assert.ok(job.await_command?.startsWith(shellQuote(process.execPath) + " "));
   assert.ok(!timers.mock.calls.some((call) => call.arguments[1] === 55_000));
   await f.finish(job);
   const review = await f.manager.review({ cwd: f.cwd, async: true });
-  assert.equal(review.status, "running"); assert.match(review.await_command!, /^node /);
+  assert.equal(review.status, "running"); assert.ok(review.await_command?.startsWith(shellQuote(process.execPath) + " "));
   assert.ok(!timers.mock.calls.some((call) => call.arguments[1] === 55_000));
   await f.finish(review);
 });
@@ -262,7 +263,9 @@ test("wait script deduplicates 60s heartbeats, advises stalls, and has no defaul
     permission_mode: "inherit", turn_number: 1, read_only: false, created_at: now, updated_at: now,
     last_activity_at: now, phase: "reconnecting", current_activity: "waiting for network", reconnect_count: 2 };
   bridge.writeRunning(running);
-  assert.doesNotMatch(bridge.awaitCommand(running.job_id), /--timeout/);
+  const command = bridge.awaitCommand(running.job_id);
+  assert.ok(command);
+  assert.doesNotMatch(command, /--timeout/);
   const recordFile = path.join(f.config.waitDir!, "jobs", running.job_id + ".json");
   let record = JSON.parse(fs.readFileSync(recordFile, "utf8"));
   assert.equal(record.last_activity_at, now);
@@ -695,6 +698,7 @@ test("resumed launch persists the session predecessor before start and orphan re
   assert.equal(launchBinding.last_session_usage_job_id, first.job_id);
   // Release the test supervisor's locks, then restore the disk state left by an abrupt exit.
   await f.manager.cancel(interrupted.job_id);
+  fs.rmSync(f.store.artifactPath(interrupted.job_id, "summary.json"), { force: true });
   f.bindings.set(launchBinding);
   f.store.writeMeta({ ...launchMeta, owner_pid: undefined, pid: undefined, pgid: undefined });
   const recovered = new JobManager(f.config, f.store, new BindingStore(f.config.bindingsFile), f.registry);
@@ -758,8 +762,8 @@ test("24h cleanup preserves running records and waiters detect disappeared recor
   fs.writeFileSync(ownedFile, JSON.stringify({ status: "completed" }));
   const otherRunning = path.join(jobsDir, "other-running.json"), terminal = path.join(jobsDir, "old-terminal.json");
   fs.writeFileSync(otherRunning, JSON.stringify({ status: "running" }));
-  fs.writeFileSync(terminal, JSON.stringify({ status: "completed" }));
-  const ownHeartbeat = path.join(waitDir, owner.heartbeat_file), oldHeartbeat = path.join(waitDir, "other-supervisor.hb");
+  fs.writeFileSync(terminal, JSON.stringify({ job_id: "old-terminal", status: "completed" }));
+  const ownHeartbeat = path.join(waitDir, owner.heartbeat_file), oldHeartbeat = path.join(waitDir, "supervisor-999999.hb");
   fs.writeFileSync(oldHeartbeat, "");
   const old = new Date(Date.now() - 3 * 86400_000);
   for (const file of [ownedFile, otherRunning, terminal, ownHeartbeat, oldHeartbeat]) fs.utimesSync(file, old, old);

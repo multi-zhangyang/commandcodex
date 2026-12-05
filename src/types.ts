@@ -62,6 +62,7 @@ export interface TurnEvidence {
   phase?: JobPhase;
   reconnect_count?: number;
   last_error?: string;
+  model?: string;
   reasoning_effort?: ReasoningEffort;
   allowed_paths?: string[];
   turn_baseline_ref?: string;
@@ -107,9 +108,11 @@ export type ParsedEventKind =
   | "turn_failed"
   | "reasoning"
   | "command"
+  | "mcp_tool_call"
   | "file_change"
   | "agent_message"
   | "error"
+  | "warning"
   | "raw"
   | "unknown";
 
@@ -121,6 +124,7 @@ export interface ParsedEvent {
   usage?: TokenUsage;
   text?: string;
   command?: string;
+  tool?: string;
   files?: string[];
   status?: string;
   exitCode?: number;
@@ -174,7 +178,6 @@ export interface JobMeta extends TurnEvidence {
   permission_mode: PermissionMode;
   binding_origin?: BindingOrigin;
   timeline_sequence?: number;
-  model?: string;
   conversation_id?: string;
   session_id?: string;
   parent_job_id?: string;
@@ -255,6 +258,7 @@ export interface HistoryRow {
   created_at: string;
   duration_ms?: number;
   permission_mode: PermissionMode;
+  model?: string;
   reasoning_effort?: ReasoningEffort;
   usage?: TokenUsage;
   turn_usage?: TokenUsage;
@@ -291,6 +295,7 @@ export interface DriverExitResult {
 export interface DriverCallbacks {
   onActivity?: () => void;
   onSpawned?: (pid: number | undefined) => void;
+  onLineTruncated?: () => void;
   onStdoutLine: (line: string) => void;
   onStderrChunk: (chunk: string) => void;
   onExit: (result: DriverExitResult) => void;
@@ -314,6 +319,9 @@ export interface DriverCapabilities {
   resume: boolean;
   readOnly: boolean;
   images?: boolean;
+  model?: boolean;
+  reasoningEffort?: boolean;
+  requireTurnCompleted?: boolean;
   usageMode?: "cumulative" | "turn";
 }
 

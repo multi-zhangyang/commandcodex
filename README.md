@@ -14,11 +14,11 @@
   </p>
 
   <p>
-    <a href="https://github.com/multi-zhangyang/commandcodex/releases/tag/v1.2.3">
-      <img src="https://img.shields.io/badge/release-v1.2.3-0EA5E9?style=flat-square&logo=github" alt="Release v1.2.3" />
+    <a href="https://github.com/multi-zhangyang/commandcodex/releases/tag/v1.2.5">
+      <img src="https://img.shields.io/badge/release-v1.2.5-0EA5E9?style=flat-square&logo=github" alt="Release v1.2.5" />
     </a>
     <img src="https://img.shields.io/badge/node-%3E%3D22-22C55E?style=flat-square&logo=node.js&logoColor=white" alt="Node >= 22" />
-    <img src="https://img.shields.io/badge/tests-203%20passing-10B981?style=flat-square" alt="203 tests passing" />
+    <img src="https://img.shields.io/badge/tests-253%20passing-10B981?style=flat-square" alt="253 tests passing" />
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-64748B?style=flat-square" alt="Linux | macOS | WSL" />
     <a href="./LICENSE">
       <img src="https://img.shields.io/badge/license-MIT-F59E0B?style=flat-square" alt="MIT License" />
@@ -45,7 +45,7 @@
 
 ## ⚡ 一键让 Agent 自动安装（推荐）
 
-> **零手工折腾**：直接把下面任意一段 Prompt 复制发给你本机的 **Antigravity CLI (`agy`)**，它会自己检查前置环境、拉取仓库、构建并跑通全部 203 项测试、严格校验并安装插件与 CLI 软链，最后运行 `commandcodex doctor` 给你出体检报告。
+> **零手工折腾**：直接把下面任意一段 Prompt 复制发给你本机的 **Antigravity CLI (`agy`)**，它会自己检查前置环境、拉取仓库、构建并跑通全部 253 项测试、严格校验并安装插件与 CLI 软链，最后运行 `commandcodex doctor` 给你出体检报告。
 
 ### 中文版 Prompt（复制直接发给 `agy`）
 
@@ -204,10 +204,10 @@ worker_send(
   async=true
 )
 
-# 2. 收到 running 后，将返回的 await_command 原样交给后台任务零轮询等待
+# 2. 收到 running 后，将返回的 await_command 原样交给后台任务等待完成直达唤醒（省略 NotificationTimeoutSeconds，无定时打扰）
 run_command(
   CommandLine="node /tmp/commandcodex-1000/wait.mjs 20261205-114841-6fb2f7",
-  WaitMsBeforeAsync=500, NotificationTimeoutSeconds=300, BypassSandbox=false
+  WaitMsBeforeAsync=500, BypassSandbox=false
 )
 # stderr 每 60s 仅吐 1 行极简活性心跳，不污染 AGY 上下文：
 #   [commandcodex] 90s phase=thinking thinking
@@ -241,7 +241,7 @@ worker_review(cwd="/repo/apps/web", mode="adversarial", base_ref="main", async=t
 <details>
 <summary><strong>返回体细节、用量口径与 <code>wait.mjs</code> 退出码约定</strong></summary>
 
-- **精简返回体（`detail: "compact"`，默认）**：省略全仓无关脏文件列表、已完成作业命令明细等冗余元数据，**不压缩任何对话上下文**；需全量字段时传 `detail: "full"`。`last_message` 默认上限 `4800` 字符并按段落/换行/Markdown 链接边界切分，被截断时直出 `last_message_file` 绝对路径。
+- **精简返回体（`detail: "compact"`，默认）**：省略全仓无关脏文件列表、已完成作业命令明细等冗余元数据，**不压缩任何对话上下文**；需全量字段时传 `detail: "full"`。启动回包、终态 compact JSON 与 `history` 均透出生效 `model`；跨模型续聊提示归入 `warnings: ["model_mismatch_on_resume"]`，不污染 `errors` / `last_error`。`last_message` 默认上限 `4800` 字符并按段落/换行/Markdown 链接边界切分，被截断时优先提示 `worker_inspect(job_id, section='last_message', max_chars=50000)` 并附 `last_message_file` 绝对路径。
 - **诚实用量口径**：Codex 的 `session_usage` 为会话累计；`turn_usage` 仅在紧邻基线已知时计算本轮增量，超时缺 usage 或手工 `bind` 后诚实省略（不拿更早成功轮次做假差）；`usage` 保留原始兼容值。
 - **Git 审计与 `bwrap` 告警**：
   - `removed_untracked_files` 标记清理原有未跟踪文件，不触发越界；

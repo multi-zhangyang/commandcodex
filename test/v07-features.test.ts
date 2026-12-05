@@ -12,6 +12,7 @@ import { loadConfig } from "../src/config.js";
 import { buildCodexArgs, CodexExecDriver, filterReadOnlySafeArgs } from "../src/drivers/codex.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
 import { isReconnectMessage, JsonlStreamParser } from "../src/drivers/jsonl-parser.js";
+import { shellQuote } from "../src/drivers/shell-quote.js";
 import { captureTurnBaseline, collectTurnDiffStat } from "../src/git/inspector.js";
 import { JobManager, projectBriefForMcp } from "../src/jobs/manager.js";
 import { WaitBridge } from "../src/jobs/wait-bridge.js";
@@ -83,7 +84,7 @@ function fullBrief(): JobBrief {
 test("WaitBridge generates a standalone sandbox command and wakes with compact terminal JSON", async (t) => {
   const f = fixture(t);
   const job = await f.manager.send({ cwd: f.cwd, message: "work", waitSeconds: 0 });
-  assert.equal(job.await_command, `node ${f.config.waitDir}/wait.mjs ${job.job_id}`);
+  assert.equal(job.await_command, `${shellQuote(process.execPath)} ${shellQuote(path.join(f.config.waitDir!, "wait.mjs"))} ${job.job_id}`);
   const pending = exec("sh", ["-c", job.await_command!], { timeout: 5000 });
   await delay(100);
   f.command("npm test", 0);
@@ -101,7 +102,9 @@ test("wait.mjs handles a quoted path, missing records, timeouts, and dead superv
   const bridge = new WaitBridge(path.join(f.dir, "wait ' space"));
   const brief = fullBrief();
   bridge.writeTerminal(brief);
-  assert.equal(JSON.parse((await exec("sh", ["-c", bridge.awaitCommand(brief.job_id)])).stdout).last_message, "done");
+  const command = bridge.awaitCommand(brief.job_id);
+  assert.ok(command);
+  assert.equal(JSON.parse((await exec("sh", ["-c", command])).stdout).last_message, "done");
   const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
   const pid = child.pid!;
   await once(child, "close");
@@ -382,8 +385,9 @@ test("bridge setup and write failures log diagnostics without failing a job", as
   const logger = t.mock.method(console, "error", (...args: unknown[]) => { errors.push(args); });
   const manager = new JobManager({ ...f.config, waitDir: blocked }, f.store, f.bindings, f.registry);
   const job = await manager.send({ cwd: f.cwd, message: "work", waitSeconds: 0 });
+  assert.equal(job.await_command, undefined);
   f.cb.onExit({ exitCode: 0, signal: null });
   assert.equal((await manager.wait(job.job_id, 3)).status, "completed");
   logger.mock.restore();
-  assert.ok(errors.length >= 3);
+  assert.equal(errors.length, 1);
 });

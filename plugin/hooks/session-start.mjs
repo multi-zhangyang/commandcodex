@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const expand = (value) => value === "~" ? os.homedir()
   : value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
 
-const quote = (value) => /^[A-Za-z0-9_./:-]+$/.test(value)
+const quote = (value) => /^[a-zA-Z0-9_@%+=:,./-]+$/.test(value)
   ? value
   : `'${value.replaceAll("'", "'\\''")}'`;
 
@@ -36,6 +36,30 @@ function readEnv(name, fallbackEnv) {
   return fromCfg || undefined;
 }
 
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); }
+  catch { return undefined; }
+}
+
+function conversationJob(runs, jobId, conversationId) {
+  if (typeof jobId !== "string" || !jobId || path.basename(jobId) !== jobId || jobId === "." || jobId === "..") return;
+  const meta = readJson(path.join(runs, jobId, "meta.json"));
+  if (meta?.conversation_id === conversationId && (meta.job_id === undefined || meta.job_id === jobId)) {
+    return { ...meta, job_id: jobId };
+  }
+}
+
+function newestRunningJob(runs, conversationId) {
+  let entries;
+  try { entries = fs.readdirSync(runs, { withFileTypes: true }); }
+  catch { return undefined; }
+  return entries.filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+    .map((entry) => conversationJob(runs, entry.name, conversationId))
+    .filter((meta) => meta?.status === "running")
+    .sort((a, b) => (b.created_at ?? "").localeCompare(a.created_at ?? "") ||
+      (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0) || b.job_id.localeCompare(a.job_id))[0];
+}
+
 function restoreNotice() {
   try {
     const input = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -44,46 +68,37 @@ function restoreNotice() {
     const mcpEnv = loadPluginMcpEnv();
     const stateDir = expand(readEnv("COMMANDCODEX_HOME", mcpEnv) || "~/.commandcodex");
     const file = expand(readEnv("COMMANDCODEX_BINDINGS_FILE", mcpEnv) || path.join(stateDir, "bindings.json"));
-    const bindings = JSON.parse(fs.readFileSync(file, "utf8"));
-    if (!bindings || typeof bindings !== "object" || !Object.hasOwn(bindings, conversationId)) return {};
-    const binding = bindings[conversationId];
-    if (!binding || typeof binding.session_id !== "string" || !binding.session_id || typeof binding.cwd !== "string") return {};
-    const jobId = binding.latest_job_id || binding.last_job_id;
-    let lastJob = "";
+    const bindings = readJson(file);
+    const saved = bindings && Object.hasOwn(bindings, conversationId) ? bindings[conversationId] : undefined;
+    const binding = typeof saved?.session_id === "string" && saved.session_id && typeof saved.cwd === "string" ? saved : undefined;
+    const runs = expand(readEnv("COMMANDCODEX_RUNS_DIR", mcpEnv) || path.join(stateDir, "runs"));
+    const boundJobId = binding?.latest_job_id || binding?.last_job_id;
+    let meta = conversationJob(runs, boundJobId, conversationId);
+    if (meta?.status !== "running") meta = newestRunningJob(runs, conversationId) ?? meta;
+    if (!binding && !meta) return {};
+    const jobId = meta?.job_id ?? boundJobId;
+    const lastJob = meta ? ` (${meta.kind}, ${meta.status})` : "";
     const extraLines = [];
-    if (typeof jobId === "string" && jobId && path.basename(jobId) === jobId && jobId !== "." && jobId !== "..") {
-      try {
-        const runs = expand(readEnv("COMMANDCODEX_RUNS_DIR", mcpEnv) || path.join(stateDir, "runs"));
-        const jobDir = path.join(runs, jobId);
-        const meta = JSON.parse(fs.readFileSync(path.join(jobDir, "meta.json"), "utf8"));
-        if (meta.conversation_id === conversationId) {
-          lastJob = ` (${meta.kind}, ${meta.status})`;
-          if (meta.status === "running") {
-            const waitDir = expand(readEnv("COMMANDCODEX_WAIT_DIR", mcpEnv) || defaultWaitDir());
-            const waitScript = path.join(waitDir, "wait.mjs");
-            const waitRecord = path.join(waitDir, "jobs", `${jobId}.json`);
-            const act = typeof meta.current_activity === "string" && meta.current_activity.trim()
-              ? ` (${meta.current_activity.replace(/\s+/g, " ").trim().slice(0, 120)})`
-              : "";
-            extraLines.push(`Active job phase: ${meta.phase || "running"}${act}`);
-            extraLines.push(fs.existsSync(waitScript) && fs.existsSync(waitRecord)
-              ? `Resume waiting with await_command: node ${quote(waitScript)} ${quote(jobId)}`
-              : `Resume waiting with: worker_wait(job_id=${JSON.stringify(jobId)})`);
-          } else {
-            const lastReply = path.join(jobDir, "last-message.md");
-            if (fs.existsSync(lastReply)) {
-              extraLines.push(`Last reply file: ${lastReply}`);
-            }
-          }
-        }
-      } catch { /* A binding remains useful when run artifacts were removed. */ }
+    if (meta?.status === "running") {
+      const waitDir = expand(readEnv("COMMANDCODEX_WAIT_DIR", mcpEnv) || defaultWaitDir());
+      const waitScript = path.join(waitDir, "wait.mjs");
+      const waitRecord = path.join(waitDir, "jobs", `${jobId}.json`);
+      const act = typeof meta.current_activity === "string" && meta.current_activity.trim()
+        ? ` (${meta.current_activity.replace(/\s+/g, " ").trim().slice(0, 120)})` : "";
+      extraLines.push(`Active job phase: ${meta.phase || "running"}${act}`);
+      extraLines.push(fs.existsSync(waitScript) && fs.existsSync(waitRecord)
+        ? `Resume waiting with await_command: ${quote(process.execPath)} ${quote(waitScript)} ${quote(jobId)}`
+        : `Resume waiting with: worker_wait(job_id=${JSON.stringify(jobId)})`);
+    } else if (meta) {
+      const lastReply = path.join(runs, jobId, "last-message.md");
+      if (fs.existsSync(lastReply)) extraLines.push(`Last reply file: ${lastReply}`);
     }
     const message = [
-      "Restored commandcodex 1:1 pairing.",
+      binding ? "Restored commandcodex 1:1 pairing." : "Found a running commandcodex job.",
       `Conversation: ${conversationId}`,
-      `Worker: ${binding.worker || "codex"}; session: ${binding.session_id}`,
-      `Workspace: ${binding.cwd}`,
-      `Send turns: ${binding.turn_count ?? 0}; last job: ${jobId || "none"}${lastJob}`,
+      `Worker: ${binding?.worker || meta?.worker || "codex"}; session: ${binding?.session_id || meta?.session_id || "pending"}`,
+      `Workspace: ${meta?.cwd ?? binding?.cwd}`,
+      `Send turns: ${binding?.turn_count ?? 0}; last job: ${jobId || "none"}${lastJob}`,
       ...extraLines,
       "Continue through worker_send using this conversation ID. Check worker_status before starting another turn.",
     ].join("\n");

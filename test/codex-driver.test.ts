@@ -121,21 +121,21 @@ test("resumed inherit restores the two Codex permission defaults", () => {
 });
 
 test("explicit CLI permission overrides suppress the matching inherited defaults", () => {
-  for (const extraArgs of [
-    ["-s", "workspace-write", "-a", "on-request"],
-    ["-sworkspace-write", "--ask-for-approval=on-request"],
-    ["--sandbox=workspace-write", "-a=on-request"],
-    ["-c", 'sandbox_mode="workspace-write"', "--config", 'approval_policy="on-request"'],
-    ["--config=sandbox_mode='workspace-write'", "-c=approval_policy='on-request'"],
-    ["-csandbox_mode='workspace-write'", "--config=approval_policy='on-request'"],
-    ["--dangerously-bypass-approvals-and-sandbox"], ["--yolo"], ["--full-auto"],
-  ]) {
-    assert.deepEqual(buildCodexArgs(makeReq({ ...resumeWithDefaults, extraArgs })), [
-      "exec", "resume", "--json", ...extraArgs, "paired-session", "-",
-    ]);
+  for (const [extraArgs, expected] of [
+    [["-s", "workspace-write", "-a", "on-request"], ["-a", "on-request", "exec", "-s", "workspace-write", "resume", "--json", "paired-session", "-"]],
+    [["-sworkspace-write", "--ask-for-approval=on-request"], ["--ask-for-approval=on-request", "exec", "-sworkspace-write", "resume", "--json", "paired-session", "-"]],
+    [["--sandbox=workspace-write", "-a=on-request"], ["-a=on-request", "exec", "--sandbox=workspace-write", "resume", "--json", "paired-session", "-"]],
+    [["-c", 'sandbox_mode="workspace-write"', "--config", 'approval_policy="on-request"'], ["exec", "resume", "--json", "-c", 'sandbox_mode="workspace-write"', "--config", 'approval_policy="on-request"', "paired-session", "-"]],
+    [["--config=sandbox_mode='workspace-write'", "-c=approval_policy='on-request'"], ["exec", "resume", "--json", "--config=sandbox_mode='workspace-write'", "-c=approval_policy='on-request'", "paired-session", "-"]],
+    [["-csandbox_mode='workspace-write'", "--config=approval_policy='on-request'"], ["exec", "resume", "--json", "-csandbox_mode='workspace-write'", "--config=approval_policy='on-request'", "paired-session", "-"]],
+    [["--dangerously-bypass-approvals-and-sandbox"], ["exec", "resume", "--json", "--dangerously-bypass-approvals-and-sandbox", "paired-session", "-"]],
+    [["--yolo"], ["exec", "resume", "--json", "--yolo", "paired-session", "-"]],
+    [["--full-auto"], ["exec", "resume", "--json", "--full-auto", "paired-session", "-"]],
+  ] as const) {
+    assert.deepEqual(buildCodexArgs(makeReq({ ...resumeWithDefaults, extraArgs: [...extraArgs] })), [...expected]);
   }
   assert.deepEqual(buildCodexArgs(makeReq({ ...resumeWithDefaults, extraArgs: ["--sandbox", "read-only"] })), [
-    "exec", "resume", "--json", "-c", 'approval_policy="never"', "--sandbox", "read-only", "paired-session", "-",
+    "exec", "--sandbox", "read-only", "resume", "--json", "-c", 'approval_policy="never"', "paired-session", "-",
   ]);
   assert.deepEqual(buildCodexArgs(makeReq({ ...resumeWithDefaults, extraArgs: ["-c", 'approval_policy="on-request"'] })), [
     "exec", "resume", "--json", "-c", 'sandbox_mode="danger-full-access"', "-c", 'approval_policy="on-request"', "paired-session", "-",

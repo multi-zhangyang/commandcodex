@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { defaultWaitDir } from "../config.js";
 import { shellQuote } from "../drivers/shell-quote.js";
@@ -7,6 +8,7 @@ import type { JobBrief, JobMeta } from "../types.js";
 
 const HEARTBEAT_INTERVAL_MS = 10_000;
 const HEARTBEAT_TTL_MS = 60_000;
+const HEARTBEAT_NAME = /^supervisor-\d+\.hb$/;
 
 const WAIT_SCRIPT = `import fs from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -19,24 +21,33 @@ if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || (timeout !== undefined && (!Number.
   finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>]" });
 const started = Date.now();
 let seen = false, lastOwnerCheck = -Infinity, lastProgress = started, lastPhase, lastKey, owner, missingSince;
+const readRecord = () => JSON.parse(fs.readFileSync(jobs + jobId + ".json", "utf8"));
 const checkOwner = () => {
   if (!owner || Date.now() - lastOwnerCheck < 2000) return;
   lastOwnerCheck = Date.now();
+  let error;
   if (typeof owner.heartbeat_file === "string" && /^[A-Za-z0-9._-]+$/.test(owner.heartbeat_file)) {
     const ttl = Number.isFinite(owner.heartbeat_ttl_ms) && owner.heartbeat_ttl_ms > 0 ? owner.heartbeat_ttl_ms : 60000;
     let alive = false;
     try { alive = Date.now() - fs.statSync(root + owner.heartbeat_file).mtimeMs <= ttl; } catch {}
-    if (!alive) finish(2, { job_id: jobId, status: "orphaned", error: "Supervisor heartbeat expired (process may have exited or suspended)" });
+    if (!alive) error = "Supervisor heartbeat expired (process may have exited or suspended)";
   } else if (Number.isInteger(owner.owner_pid) && owner.owner_pid > 0) {
     try { process.kill(owner.owner_pid, 0); }
     catch (err) {
-      if (err.code === "ESRCH") finish(2, { job_id: jobId, status: "orphaned", error: "Supervisor process exited before job finished" });
+      if (err.code === "ESRCH") error = "Supervisor process exited before job finished";
     }
+  }
+  if (error) {
+    try {
+      const record = readRecord();
+      if (record.status !== "running") finish(0, record.brief ?? record);
+    } catch {}
+    finish(2, { job_id: jobId, status: "orphaned", error });
   }
 };
 const tick = () => {
   try {
-    const record = JSON.parse(fs.readFileSync(jobs + jobId + ".json", "utf8"));
+    const record = readRecord();
     seen = true;
     owner = { heartbeat_file: record.heartbeat_file, heartbeat_ttl_ms: record.heartbeat_ttl_ms, owner_pid: record.owner_pid };
     missingSince = undefined;
@@ -46,7 +57,7 @@ const tick = () => {
     if (urgent || Date.now() - lastProgress >= 60000) {
       lastProgress = Date.now();
       const elapsedSec = Math.max(0, Math.floor((Date.now() - (record.started_at ?? started)) / 1000));
-      const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 80);
+      const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 120);
       const phase = record.phase ?? "-";
       const reconnects = record.reconnect_count ?? 0;
       const key = phase + "\\0" + act + "\\0" + reconnects;
@@ -82,6 +93,30 @@ tick();
 
 let lastCleanup = -Infinity;
 
+function readWaitRecord(waitDir: string, jobId: string) {
+  if (!/^[A-Za-z0-9_-]+$/.test(jobId)) return undefined;
+  try {
+    const file = path.join(waitDir, "jobs", jobId + ".json");
+    const record = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (record?.job_id === jobId && typeof record.status === "string") return record;
+  } catch { return undefined; }
+}
+
+export function readTerminalWaitBrief(waitDir: string, jobId: string): JobBrief | undefined {
+  const record = readWaitRecord(waitDir, jobId);
+  if (record && record.status !== "running") return record.brief ?? record;
+}
+
+export function isJobHeartbeatAlive(waitDir: string, jobId: string): boolean {
+  const record = readWaitRecord(waitDir, jobId);
+  if (record?.status !== "running" || typeof record.heartbeat_file !== "string" || !HEARTBEAT_NAME.test(record.heartbeat_file)) return false;
+  const ttl = record.heartbeat_ttl_ms;
+  try {
+    const { mtimeMs } = fs.statSync(path.join(waitDir, record.heartbeat_file));
+    return Date.now() - mtimeMs <= (Number.isFinite(ttl) && ttl > 0 ? ttl : HEARTBEAT_TTL_MS);
+  } catch { return false; }
+}
+
 /** Shared /tmp completion records readable by a sandboxed host task across PID namespaces. */
 export class WaitBridge {
   private readonly waitDir: string;
@@ -91,6 +126,7 @@ export class WaitBridge {
   private readonly hbPath: string;
   private readonly runningIds = new Set<string>();
   private hbTimer?: NodeJS.Timeout;
+  private ready = false;
 
   constructor(waitDir = defaultWaitDir()) {
     this.waitDir = waitDir;
@@ -99,18 +135,32 @@ export class WaitBridge {
     this.hbFile = `supervisor-${process.pid}.hb`;
     this.hbPath = path.join(waitDir, this.hbFile);
     try {
+      const resolved = path.resolve(waitDir);
+      const created = fs.mkdirSync(waitDir, { recursive: true, mode: 0o700 });
+      const stat = fs.lstatSync(waitDir);
+      const wrongOwner = typeof process.getuid === "function" && stat.uid !== process.getuid();
+      const sharedRoot = resolved === path.parse(resolved).root || resolved === path.resolve(os.tmpdir()) || resolved === "/tmp" || (stat.mode & 0o1000) !== 0;
+      if (!stat.isDirectory() || (!created && (wrongOwner || sharedRoot))) {
+        throw new Error(`Wait directory must be a private, owned directory: ${waitDir}`);
+      }
+      fs.chmodSync(waitDir, 0o700);
       fs.mkdirSync(this.jobsDir, { recursive: true, mode: 0o700 });
-      try { fs.chmodSync(waitDir, 0o700); }
-      catch (err) { console.error("[commandcodex] wait bridge chmod failed:", err); }
       this.atomicWrite(this.scriptPath, WAIT_SCRIPT);
+      this.ready = true;
     } catch (err) { console.error("[commandcodex] wait bridge setup failed:", err); }
   }
 
-  awaitCommand(jobId: string): string {
-    return `node ${shellQuote(this.scriptPath)} ${shellQuote(jobId)}`;
+  awaitCommand(jobId: string): string | undefined {
+    if (!this.ready) return undefined;
+    return `${shellQuote(process.execPath)} ${shellQuote(this.scriptPath)} ${shellQuote(jobId)}`;
+  }
+
+  hasRunningRecord(jobId: string): boolean {
+    return this.ready && readWaitRecord(this.waitDir, jobId)?.status === "running";
   }
 
   writeRunning(meta: JobMeta): void {
+    if (!this.ready) return;
     this.runningIds.add(meta.job_id);
     this.ensureHeartbeat();
     this.write(meta.job_id, { job_id: meta.job_id, status: "running", owner_pid: process.pid,
@@ -122,6 +172,7 @@ export class WaitBridge {
 
   /** Pre-seed a detached runner's heartbeat and bridge record before the runner finishes booting. */
   writeDetachedRunning(meta: JobMeta, runnerPid: number): void {
+    if (!this.ready) return;
     const hbFile = `supervisor-${runnerPid}.hb`;
     const hbPath = path.join(this.waitDir, hbFile);
     try { fs.writeFileSync(hbPath, `${Date.now()}\n`, { mode: 0o600 }); }
@@ -134,6 +185,7 @@ export class WaitBridge {
   }
 
   writeTerminal(brief: JobBrief): void {
+    if (!this.ready) return;
     this.runningIds.delete(brief.job_id);
     if (!this.runningIds.size) this.stopHeartbeat(false);
     this.write(brief.job_id, { job_id: brief.job_id, status: brief.status, owner_pid: process.pid,
@@ -141,6 +193,7 @@ export class WaitBridge {
   }
 
   close(): void {
+    if (!this.ready) return;
     this.runningIds.clear();
     this.stopHeartbeat(true);
   }
@@ -179,15 +232,16 @@ export class WaitBridge {
       if (Date.now() - lastCleanup < 3600_000) return;
       lastCleanup = Date.now();
       for (const name of fs.readdirSync(this.jobsDir)) {
-        if (!name.endsWith(".json") || this.runningIds.has(name.slice(0, -5))) continue;
+        const id = name.slice(0, -5);
+        if (!name.endsWith(".json") || this.runningIds.has(id)) continue;
         const file = path.join(this.jobsDir, name);
         try {
           if (Date.now() - fs.statSync(file).mtimeMs > 86400_000 &&
-              JSON.parse(fs.readFileSync(file, "utf8")).status !== "running") fs.unlinkSync(file);
+              readTerminalWaitBrief(this.waitDir, id)) fs.unlinkSync(file);
         } catch { /* Ignore concurrent cleanup races. */ }
       }
       for (const name of fs.readdirSync(this.waitDir)) {
-        if (!name.endsWith(".hb") || name === this.hbFile) continue;
+        if (!HEARTBEAT_NAME.test(name) || name === this.hbFile) continue;
         const file = path.join(this.waitDir, name);
         try {
           if (Date.now() - fs.statSync(file).mtimeMs > 86400_000) fs.unlinkSync(file);

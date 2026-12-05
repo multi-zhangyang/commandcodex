@@ -62,7 +62,7 @@ export function historyRow(meta: JobMeta, brief?: JobBrief): HistoryRow {
   return { job_id: meta.job_id, worker: meta.worker, kind: meta.kind, status: meta.status,
     conversation_id: meta.conversation_id, session_id: meta.session_id, turn_number: meta.turn_number,
     timeline_sequence: meta.timeline_sequence, created_at: meta.created_at, duration_ms: meta.duration_ms,
-    permission_mode: meta.permission_mode, reasoning_effort: meta.reasoning_effort, usage: meta.usage,
+    permission_mode: meta.permission_mode, model: meta.model, reasoning_effort: meta.reasoning_effort, usage: meta.usage,
     turn_usage: meta.turn_usage, session_usage: meta.session_usage,
     review_verdict: meta.review_result?.verdict, has_turn_diff: meta.has_turn_diff, has_reasoning: meta.has_reasoning,
     last_message_preview: brief?.last_message?.replace(/\s+/g, " ").slice(0, 240) || undefined };
@@ -293,6 +293,7 @@ export class RunStore {
         }
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        previous = this.maxRecordedSequence();
       }
       writeFileAtomic(file, String(previous + 1));
       return previous + 1;

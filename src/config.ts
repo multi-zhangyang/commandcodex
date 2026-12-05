@@ -52,7 +52,29 @@ export function expandHome(p: string, homeDir = os.homedir()): string {
 }
 
 const CODEX_CONFIG_KEYS = new Set(["sandbox_mode", "approval_policy", "model", "model_reasoning_effort"]);
-const TOML_STRINGS_AND_COMMENTS = /"""(?:\\[\s\S]|[^"\\]|"(?!""))*"{3,5}|'''[\s\S]*?'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*/g;
+const TOML_TOKENS = /"""(?:\\[\s\S]|[^"\\]|"(?!""))*"{3,5}|'''[\s\S]*?'{3,5}|"(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*'|#[^\r\n]*|[{}]/g;
+
+function tomlString(value: string): string | undefined {
+  const quote = /^(?:"""|'''|"|')/.exec(value)?.[0];
+  if (!quote || !value.endsWith(quote) || value.length < 2 * quote.length) return undefined;
+  const body = value.slice(quote.length, -quote.length);
+  if (quote[0] === "'") return body;
+  return body.replace(/\\(U[\da-fA-F]{8}|x[\da-fA-F]{2}|u[\da-fA-F]{4}|["\\btnfre])/g, (escape, code: string) => {
+    if (code[0] === "U" || code[0] === "x") return String.fromCodePoint(parseInt(code.slice(1), 16));
+    if (code === "e") return "\x1b";
+    return JSON.parse('"' + escape + '"');
+  });
+}
+
+function tomlInlineTable(value: string): string | undefined {
+  if (!value.startsWith("{")) return undefined;
+  let depth = 0;
+  for (const { 0: token, index } of value.matchAll(TOML_TOKENS)) {
+    if (token === "{") depth++;
+    if (token === "}" && --depth === 0) return value.slice(0, index + 1);
+  }
+  return undefined;
+}
 
 export function inspectCodexConfig(env: NodeJS.ProcessEnv = process.env): {
   path: string;
@@ -66,16 +88,20 @@ export function inspectCodexConfig(env: NodeJS.ProcessEnv = process.env): {
   const values: Record<string, string> = {};
   try {
     const raw = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")
-      .replace(TOML_STRINGS_AND_COMMENTS, (token) => {
-        if (!token.startsWith('"""') && !token.startsWith("'''")) return token;
-        const value = token.slice(3, -3).replace(/^\r?\n/, "");
-        return /[\r\n]/.test(value) ? '""' : token[0] + value + token[0];
+      .replace(TOML_TOKENS, (token) => {
+        if (token.startsWith("#")) return "";
+        const singleLine = token.replace(/^("""|''')\r?\n/, "$1");
+        return /[\r\n]/.test(singleLine) ? '""' : singleLine;
       });
     for (const line of raw.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed.startsWith("[")) break;
-      const match = /^([A-Za-z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/.exec(trimmed);
-      if (match && CODEX_CONFIG_KEYS.has(match[1])) values[match[1]] = match[2] ?? match[3] ?? "";
+      const match = /^("(?:\\.|[^"\\])*"|'[^']*'|[\w-]+)\s*=\s*(.+)$/.exec(trimmed);
+      if (!match) continue;
+      const key = tomlString(match[1]) ?? match[1];
+      if (!CODEX_CONFIG_KEYS.has(key)) continue;
+      const value = tomlString(match[2]) ?? (key === "approval_policy" ? tomlInlineTable(match[2]) : undefined);
+      if (value !== undefined) values[key] = value;
     }
   } catch { /* The user config may be unreadable. */ }
   return { path: configPath, exists: true, values };

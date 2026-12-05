@@ -40,7 +40,7 @@ export function killProcessGroup(
  * once, then discard its remaining bytes through the next newline.
  */
 export function createBoundedLineReader(
-  onLine: (line: string) => void,
+  onLine: (line: string, truncated: boolean) => void,
   maxLineBytes = 256 * 1024,
 ): { push: (chunk: string | Buffer) => void; flush: () => void } {
   if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes <= 0) {
@@ -58,7 +58,7 @@ export function createBoundedLineReader(
       ? new StringDecoder("utf8").write(bytes)
       : bytes.toString("utf8");
     length = 0;
-    onLine(text.replace(/\r$/, "") + (truncated ? "...(line truncated)" : ""));
+    onLine(text.replace(/\r$/, "") + (truncated ? "...(line truncated)" : ""), truncated);
   };
 
   return {

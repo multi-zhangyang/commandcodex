@@ -21,6 +21,40 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+function* codexOptions(args: string[]) {
+  for (let i = 0; i < args.length; i++) {
+    const start = i;
+    const arg = args[i];
+    const flag = /^(?:--(?:model|config|profile|sandbox|ask-for-approval)(?==|$)|-[mcpsa])/.exec(arg)?.[0];
+    let value: string | undefined;
+    if (flag && arg !== flag) value = arg.slice(flag.length).replace(/^=/, "");
+    else if (flag && i + 1 < args.length && !args[i + 1].startsWith("-")) value = args[++i];
+    yield { flag: flag ?? arg, value, start, end: i + 1 };
+  }
+}
+
+function skipsBaseConfig(flag: string): boolean {
+  return flag === "--ignore-user-config" || flag === "-p" || flag === "--profile";
+}
+
+export function resolveEffectiveCodexModel(explicitModel: string | undefined, extraArgs: string[], env?: NodeJS.ProcessEnv): string | undefined {
+  if (explicitModel) return explicitModel;
+  let model: string | undefined;
+  let skipConfig = false;
+  for (const { flag, value } of codexOptions(extraArgs)) {
+    if (skipsBaseConfig(flag)) skipConfig = true;
+    if (!value) continue;
+    if (flag === "-m" || flag === "--model") {
+      model = value;
+    } else if (flag === "-c" || flag === "--config") {
+      const setting = /^\s*model\s*=\s*(.+?)\s*$/s.exec(value);
+      if (setting) model = setting[1].replace(/^(["'])(.*)\1$/s, "$2");
+    }
+  }
+  if (model) return model;
+  return skipConfig ? undefined : readCodexConfigDefaults(env).values?.model || undefined;
+}
+
 function permissionArgs(mode: PermissionMode): string[] {
   switch (mode) {
     case "inherit":
@@ -47,20 +81,21 @@ function inheritedPermissionArgs(
   extraArgs: string[],
 ): string[] {
   let { sandbox_mode, approval_policy } = config;
-  for (const [index, arg] of extraArgs.entries()) {
-    if (READ_ONLY_FORBIDDEN_FLAGS.has(arg)) return [];
-    const configArg = arg === "-c" || arg === "--config"
-      ? extraArgs[index + 1]
-      : /^(?:-c=?|--config=)(.+)$/.exec(arg)?.[1];
-    if (/^(?:-s|--sandbox(?:=|$))/.test(arg) || /^\s*sandbox_mode\s*=/.test(configArg ?? "")) {
+  for (const { flag, value } of codexOptions(extraArgs)) {
+    if (skipsBaseConfig(flag) || READ_ONLY_FORBIDDEN_FLAGS.has(flag)) return [];
+    const configArg = flag === "-c" || flag === "--config" ? value : undefined;
+    if (flag === "-s" || flag === "--sandbox" || /^\s*sandbox_mode\s*=/.test(configArg ?? "")) {
       sandbox_mode = undefined;
     }
-    if (/^(?:-a|--ask-for-approval(?:=|$))/.test(arg) || /^\s*approval_policy\s*=/.test(configArg ?? "")) {
+    if (flag === "-a" || flag === "--ask-for-approval" || /^\s*approval_policy\s*=/.test(configArg ?? "")) {
       approval_policy = undefined;
     }
   }
-  return Object.entries({ sandbox_mode, approval_policy })
-    .flatMap(([key, value]) => value ? ["-c", `${key}=${JSON.stringify(value)}`] : []);
+  return Object.entries({ sandbox_mode, approval_policy }).flatMap(([key, value]) => {
+    if (!value) return [];
+    const encoded = key === "approval_policy" && value.startsWith("{") && value.endsWith("}") ? value : JSON.stringify(value);
+    return ["-c", `${key}=${encoded}`];
+  });
 }
 
 function isNonReadOnlySandboxValue(rawValue: string): boolean {
@@ -82,76 +117,23 @@ function scanUnsafeReadOnlyIndices(extraArgs: string[]): {
   const unsafeIndices = new Set<number>();
   let reason: string | undefined;
 
-  const mark = (msg: string, ...indices: number[]) => {
+  const mark = (msg: string, start: number, end: number) => {
     if (!reason) reason = msg;
-    for (const idx of indices) unsafeIndices.add(idx);
+    for (let i = start; i < end; i++) unsafeIndices.add(i);
   };
 
-  for (let i = 0; i < extraArgs.length; i++) {
-    const arg = extraArgs[i];
-    if (READ_ONLY_FORBIDDEN_FLAGS.has(arg)) {
-      mark(`Flag "${arg}" is forbidden in read-only mode`, i);
-      continue;
-    }
-
-    if (arg === "-s" || arg === "--sandbox") {
-      const next = extraArgs[i + 1];
-      if (!next || isNonReadOnlySandboxValue(next)) {
-        mark(`Sandbox flag "${arg} ${next ?? ""}" is not read-only`, i, ...(next ? [i + 1] : []));
+  for (const { flag, value, start, end } of codexOptions(extraArgs)) {
+    if (READ_ONLY_FORBIDDEN_FLAGS.has(flag)) {
+      mark(`Flag "${flag}" is forbidden in read-only mode`, start, end);
+    } else if (flag === "-s" || flag === "--sandbox") {
+      if (!value || isNonReadOnlySandboxValue(value)) {
+        mark(`Sandbox flag "${extraArgs.slice(start, end).join(" ")}" is not read-only`, start, end);
       }
-      if (next) i++;
-      continue;
-    }
-
-    if (arg.startsWith("-s") && arg.length > 2) {
-      const val = arg.startsWith("-s=") ? arg.slice(3) : arg.slice(2);
-      if (isNonReadOnlySandboxValue(val)) {
-        mark(`Sandbox flag "${arg}" is not read-only`, i);
-      }
-      continue;
-    }
-
-    if (arg.startsWith("--sandbox=")) {
-      const val = arg.slice("--sandbox=".length);
-      if (isNonReadOnlySandboxValue(val)) {
-        mark(`Sandbox flag "${arg}" is not read-only`, i);
-      }
-      continue;
-    }
-
-    if (arg === "-c" || arg === "--config") {
-      const next = extraArgs[i + 1];
-      if (next && enablesWorkspaceNetwork(next)) mark(`Config override "${next}" enables network in read-only mode`, i, i + 1);
-      if (next && /^\s*sandbox_mode\s*=/.test(next)) {
-        const val = next.slice(next.indexOf("=") + 1);
-        if (isNonReadOnlySandboxValue(val)) {
-          mark(`Config override "${next}" overrides read-only sandbox_mode`, i, i + 1);
-        }
-      }
-      if (next) i++;
-      continue;
-    }
-
-    if (arg.startsWith("-c") && arg.length > 2) {
-      const expr = arg.startsWith("-c=") ? arg.slice(3) : arg.slice(2);
-      if (enablesWorkspaceNetwork(expr)) mark(`Config override "${arg}" enables network in read-only mode`, i);
-      if (/^\s*sandbox_mode\s*=/.test(expr)) {
-        const val = expr.slice(expr.indexOf("=") + 1);
-        if (isNonReadOnlySandboxValue(val)) {
-          mark(`Config override "${arg}" overrides read-only sandbox_mode`, i);
-        }
-      }
-      continue;
-    }
-
-    if (arg.startsWith("--config=")) {
-      const expr = arg.slice("--config=".length);
-      if (enablesWorkspaceNetwork(expr)) mark(`Config override "${arg}" enables network in read-only mode`, i);
-      if (/^\s*sandbox_mode\s*=/.test(expr)) {
-        const val = expr.slice(expr.indexOf("=") + 1);
-        if (isNonReadOnlySandboxValue(val)) {
-          mark(`Config override "${arg}" overrides read-only sandbox_mode`, i);
-        }
+    } else if ((flag === "-c" || flag === "--config") && value) {
+      if (enablesWorkspaceNetwork(value)) {
+        mark(`Config override "${value}" enables network in read-only mode`, start, end);
+      } else if (/^\s*sandbox_mode\s*=/.test(value) && isNonReadOnlySandboxValue(value.slice(value.indexOf("=") + 1))) {
+        mark(`Config override "${value}" overrides read-only sandbox_mode`, start, end);
       }
     }
   }
@@ -202,7 +184,8 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
     throw new Error("network_access is not allowed in read-only mode");
   }
   for (const arg of req.extraArgs) {
-    if (arg === "--" || arg === "-" || /^(-C|--cd(?:=|$)|--cwd(?:=|$)|--last(?:=|$)|--all(?:=|$))/.test(arg)) {
+    if (arg === "--" || arg === "-" ||
+        /^(?:-[ChV]|--(?:cd|cwd|last|all|help|version|worktree|ephemeral)(?:=|$))/.test(arg)) {
       throw new Error(`Reserved structural extra_args flag: ${arg}`);
     }
   }
@@ -210,9 +193,23 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
     assertReadOnlySafeExtraArgs(req.extraArgs);
   }
 
-  const args: string[] = ["exec"];
   const isResume = Boolean(req.resume);
+  const rootArgs: string[] = [];
+  const execArgs: string[] = [];
+  const extraArgs: string[] = [];
+  let hasModel = Boolean(req.model);
+  for (const { flag, start, end } of codexOptions(req.extraArgs)) {
+    if (flag === "-m" || flag === "--model") {
+      if (hasModel) throw new Error("Duplicate Codex model selector: use only one of model, -m or --model");
+      hasModel = true;
+    }
+    const option = req.extraArgs.slice(start, end);
+    if (flag === "-a" || flag === "--ask-for-approval") rootArgs.push(...option);
+    else if (isResume && (flag === "-p" || flag === "--profile" || flag === "-s" || flag === "--sandbox")) execArgs.push(...option);
+    else extraArgs.push(...option);
+  }
 
+  const args = [...rootArgs, "exec", ...execArgs];
   if (isResume) {
     if (!req.sessionId) {
       throw new Error("Codex resume requires a valid sessionId");
@@ -239,9 +236,7 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
     args.push(...inheritedPermissionArgs(req.inheritedCodexConfig, req.extraArgs));
   }
   // Place extraArgs before permissionArgs so explicit permissionMode takes final precedence.
-  if (req.extraArgs.length > 0) {
-    args.push(...req.extraArgs);
-  }
+  args.push(...extraArgs);
 
   if (req.reasoningEffort) {
     args.push("-c", `model_reasoning_effort="${req.reasoningEffort}"`);
@@ -275,7 +270,10 @@ export function buildCodexArgs(req: WorkerRunRequest): string[] {
  */
 export class CodexExecDriver implements WorkerDriver {
   readonly name = "codex";
-  readonly capabilities: DriverCapabilities = { resume: true, readOnly: true, images: true, usageMode: "cumulative" };
+  readonly capabilities: DriverCapabilities = {
+    resume: true, readOnly: true, images: true, model: true, reasoningEffort: true,
+    requireTurnCompleted: true, usageMode: "cumulative",
+  };
 
   constructor(private readonly codexBin: string) {}
 
@@ -312,7 +310,8 @@ export class CodexExecDriver implements WorkerDriver {
 
     callbacks.onSpawned?.(child.pid);
 
-    const stdout = createBoundedLineReader((line) => {
+    const stdout = createBoundedLineReader((line, truncated) => {
+      if (truncated) callbacks.onLineTruncated?.();
       if (line.trim().length > 0) callbacks.onStdoutLine(line);
     }, 4 * 1024 * 1024);
     let exited = false;

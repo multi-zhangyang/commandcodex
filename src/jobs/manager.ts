@@ -2,9 +2,11 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir, expandHome } from "../config.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { DEFAULT_MAX_BRIEF_CHARS, defaultWaitDir, expandHome, parseExtraArgs } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
-import { isReconnectMessage, JsonlStreamParser } from "../drivers/jsonl-parser.js";
+import { resolveEffectiveCodexModel } from "../drivers/codex.js";
+import { isReconnectMessage, JsonlStreamParser, type JsonlSnapshot } from "../drivers/jsonl-parser.js";
 import {
   collectFullDiff,
   collectGitEvidence,
@@ -22,7 +24,7 @@ import {
   type GitFingerprint,
 } from "../git/inspector.js";
 import { activityFields } from "./activity.js";
-import { WaitBridge } from "./wait-bridge.js";
+import { isJobHeartbeatAlive, WaitBridge } from "./wait-bridge.js";
 import { acquireFileLock, adoptFileLock, isProcessAlive, isProcessGroupAlive, readProcessIdentity, type FileLock } from "../store/file-lock.js";
 import { forceKillProcessGroup } from "../drivers/process-group.js";
 import { BindingStore } from "../store/binding-store.js";
@@ -54,6 +56,8 @@ import type {
 } from "../types.js";
 
 const MAX_BRIEF_DIFF_STAT_CHARS = 1500;
+const RUNNING_HINT = "Still running. For zero-polling wakeup, run await_command in background (WaitMsBeforeAsync=500; omit NotificationTimeoutSeconds) and wait for completion; or call worker_wait later.";
+const WAIT_HINT = "Still running. Wait with worker_wait(job_id) or inspect worker_status(job_id).";
 const ISOLATED_BWRAP_WARNING = "isolated_bwrap_run_detected";
 const ISOLATED_BWRAP_HINT =
   "Detected isolated bwrap execution (--ro-bind/--tmpfs/--overlay); real workspace build artifacts (e.g. dist/) may be stale. Verify or re-run build commands in the real workspace before E2E/visual verification.";
@@ -61,6 +65,14 @@ const ISOLATED_BWRAP_HINT =
 function mergeWarnings(...lists: Array<string[] | undefined>): string[] | undefined {
   const merged = [...new Set(lists.flatMap((list) => list ?? []))];
   return merged.length ? merged : undefined;
+}
+
+function parserWarnings(snap: JsonlSnapshot): string[] {
+  return snap.isolatedBwrapDetected ? [...snap.warnings, ISOLATED_BWRAP_WARNING] : snap.warnings;
+}
+
+function truncatedMessageHint(filePath: string): string {
+  return `last_message truncated; call worker_inspect(job_id, section='last_message', max_chars=50000) to read the full reply (also saved at ${filePath}).`;
 }
 
 export interface JobManagerOptions {
@@ -105,6 +117,80 @@ function clipLabel(value: string, maxChars: number): string {
   return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 3)}...`;
 }
 
+function formatCommandForActivity(command: string): string {
+  let display = command.trim();
+  const wrapper = /^(?:\/usr)?(?:\/bin\/)?(?:bash|sh|zsh)\s+-[A-Za-z]*c\s+(?:'([^']*)'|"((?:\\.|[^"\\])*)")$/;
+  for (let depth = 0; depth < 2; depth++) {
+    const match = wrapper.exec(display);
+    if (!match) break;
+    display = (match[1] ?? match[2].replace(/\\(["\\])/g, "$1")).trim();
+  }
+  return display;
+}
+
+type CommandPhase = "testing" | "editing" | "executing";
+const wrapperOptions = new Map<string, string[]>([
+  ["env", ["-u", "--unset", "-C", "--chdir"]], ["timeout", ["-s", "--signal", "-k", "--kill-after"]],
+  ["nice", ["-n", "--adjustment"]], ["nohup", []], ["exec", ["-a"]], ["command", []],
+  ["time", ["-f", "--format", "-o", "--output"]],
+]);
+
+function invocationPhase(words: string[]): CommandPhase {
+  let i = 0;
+  while (i < words.length) {
+    const word = words[i++];
+    if (/^[A-Za-z_]\w*=/.test(word)) continue;
+    const name = path.basename(word);
+    const options = wrapperOptions.get(name);
+    if (options) {
+      while (words[i]?.startsWith("-")) {
+        const option = words[i++];
+        if (option === "--") break;
+        if (name === "command" && /^-[^ -]*[vV]/.test(option)) return "executing";
+        if (options.includes(option)) i++;
+      }
+      if (name === "timeout") i++;
+      continue;
+    }
+    if (/^(bash|sh|zsh)$/.test(name) && /^-[a-zA-Z]*c$/.test(words[i]) && words[i + 1]) return commandPhase(words[i + 1]);
+    if (/^(vitest|jest|pytest|playwright|mocha|ava|tap)$/.test(name)) return "testing";
+    if (/^(cargo|go|npm|pnpm|yarn|bun)$/.test(name) && words[i] === "test") return "testing";
+    if (name === "node" && words[i] === "--test") return "testing";
+    if (/^(python(?:\d+(?:\.\d+)*)?|py)$/.test(name)) {
+      while (words[i]?.startsWith("-") && !/^(?:-[cm]|--$)/.test(words[i])) {
+        const option = words[i++];
+        if (option === "-W" || option === "-X") i++;
+      }
+      if (words[i] === "-m" && words[i + 1] === "unittest") return "testing";
+    }
+    return name === "apply_patch" ? "editing" : "executing";
+  }
+  return "executing";
+}
+
+function commandPhase(command: string): CommandPhase {
+  let phase: CommandPhase = "executing";
+  const segments = command.match(/(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|(?<![^\s;|&])#[^\n]*|[^'"\\;&|\n])+/g) ?? [];
+  for (const segment of segments) {
+    const invoked = invocationPhase(parseExtraArgs(segment));
+    if (invoked === "testing") return invoked;
+    if (invoked === "editing") phase = invoked;
+  }
+  return phase;
+}
+
+function formatEditedFilesForActivity(files: string[] | undefined, cwd: string): string {
+  if (!files?.length) return "files";
+  const paths = files.map((file) => {
+    if (!path.isAbsolute(file)) return file;
+    const relative = path.relative(cwd, file);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return file;
+    return relative.replaceAll(path.sep, "/") || ".";
+  });
+  const [first, ...rest] = new Set(paths);
+  return rest.length ? `${first} (+${rest.length} more)` : first;
+}
+
 export function projectBriefForMcp(brief: JobBrief, detail: BriefDetail = "compact", options?: { listRow?: boolean }): JobBrief {
   if (detail === "full") return brief;
   const git = brief.git_evidence;
@@ -143,7 +229,7 @@ interface ActiveJob {
   resolveCompletion: (brief: JobBrief) => void;
   timeoutTimer?: NodeJS.Timeout;
   idleTimer?: NodeJS.Timeout;
-  activeCommands: Map<string, { command: string; phase: "testing" | "editing" | "executing" }>;
+  activeCommands: Map<string, { activity: string; phase: CommandPhase }>;
   activityTimer?: NodeJS.Timeout;
   lastActivityPersistMs: number;
   lastBridgeWriteMs: number;
@@ -273,6 +359,8 @@ function buildSandboxBoundaryNote(
         : "cli-default (often disabled; 127.0.0.1 bind fails with EPERM unless enabled)";
     return `[${prefix}: mode=workspace-write, writable_root=${cwd}, network=${netDesc}.]`;
   }
+  if (updated && permissionMode === "inherit") return `[${prefix}: mode=inherit (using configured permissions).]`;
+  if (updated && permissionMode === "bypass") return `[${prefix}: mode=bypass (full access).]`;
   return undefined;
 }
 
@@ -434,7 +522,8 @@ export class JobManager {
       permissionMode,
       networkAccess: input.networkAccess !== undefined ? input.networkAccess
         : permissionMode === "workspace-write" && this.config.defaultWorkspaceNetwork ? true : undefined,
-      extraArgs: input.extraArgs ?? this.config.extraArgs,
+      extraArgs: input.extraArgs ?? (readOnly && driver.sanitizeReadOnlyArgs
+        ? driver.sanitizeReadOnlyArgs(this.config.extraArgs) : this.config.extraArgs),
 
       waitSeconds: input.async === true ? 0 : input.waitSeconds,
       timeoutSeconds: input.timeoutSeconds,
@@ -683,33 +772,49 @@ export class JobManager {
         const runnerPid = meta.runner_pid;
         const runnerAlive = () => isProcessAlive(runnerPid, meta.runner_identity);
         if (runnerPid && runnerAlive()) {
+          let currentMeta = meta;
+          const terminalBrief = () => {
+            currentMeta = this.store.getMeta(resolvedJobId) ?? currentMeta;
+            if (currentMeta.status === "running") return undefined;
+            this.forgetOrphan(currentMeta);
+            return this.briefForMeta(currentMeta);
+          };
           try { process.kill(runnerPid, "SIGTERM"); } catch { /* Runner may have exited. */ }
           const graceDeadline = Date.now() + 3500;
           while (Date.now() < graceDeadline) {
-            const latest = this.store.getMeta(resolvedJobId);
-            if (latest && latest.status !== "running" && !runnerAlive()) {
-              this.forgetOrphan(meta);
-              return this.briefForMeta(latest);
+            if (!runnerAlive()) {
+              const terminal = terminalBrief();
+              if (terminal) return terminal;
             }
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await delay(50);
           }
-          const latestBeforeForce = this.store.getMeta(resolvedJobId);
-          if (latestBeforeForce && latestBeforeForce.status !== "running") {
-            this.forgetOrphan(meta);
-            return this.briefForMeta(latestBeforeForce);
-          }
-          const currentMeta = latestBeforeForce ?? meta;
+          let terminal = terminalBrief();
+          if (terminal) return terminal;
           if (this.workerAlive(currentMeta)) {
             forceKillProcessGroup(currentMeta.pgid ?? currentMeta.pid);
+            const workerDeadline = Date.now() + 1000;
+            while (this.workerAlive(currentMeta) && Date.now() < workerDeadline) await delay(50);
           }
+          if (!this.workerAlive(currentMeta)) {
+            const finalizeDeadline = Date.now() + 5000;
+            while (runnerAlive() && Date.now() < finalizeDeadline) {
+              terminal = terminalBrief();
+              if (terminal) return terminal;
+              await delay(50);
+            }
+          }
+          terminal = terminalBrief();
+          if (terminal) return terminal;
           if (runnerAlive() || isProcessGroupAlive(runnerPid, meta.runner_identity)) forceKillProcessGroup(runnerPid);
           const forceDeadline = Date.now() + 1000;
           while ((this.workerAlive(currentMeta) || runnerAlive()) && Date.now() < forceDeadline) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await delay(50);
           }
           if (this.workerAlive(currentMeta) || runnerAlive()) {
             throw new Error("Detached runner or worker is still alive; cancellation has not completed");
           }
+          terminal = terminalBrief();
+          if (terminal) return terminal;
           this.forgetOrphan(currentMeta);
           currentMeta.status = "cancelled";
           currentMeta.finished_at = new Date().toISOString();
@@ -740,7 +845,7 @@ export class JobManager {
             await new Promise((resolve) => setTimeout(resolve, 50));
           }
           if (this.workerAlive(meta)) throw new Error("Worker is still alive; cancellation has not completed");
-        } else if (isProcessAlive(meta.owner_pid, meta.owner_identity)) {
+        } else if (this.isJobAlive(meta)) {
           throw new Error("This job is being prepared by another live supervisor; cancel it there");
         }
         this.forgetOrphan(meta);
@@ -873,6 +978,11 @@ export class JobManager {
     return isProcessAlive(meta.pid, meta.pid_identity) || isProcessGroupAlive(meta.pgid ?? meta.pid, meta.pid_identity);
   }
 
+  private isJobAlive(meta: JobMeta): boolean {
+    return this.workerAlive(meta) || isProcessAlive(meta.owner_pid, meta.owner_identity) ||
+      isJobHeartbeatAlive(this.config.waitDir ?? defaultWaitDir(), meta.job_id);
+  }
+
   private workspaceKey(meta: JobMeta): string {
     if (meta.workspace_root) return meta.workspace_root;
     // Older running artifacts did not persist the repository root.
@@ -902,13 +1012,19 @@ export class JobManager {
   private reconcileJob(jobId: string): void {
     if (this.activeJobs.has(jobId)) return;
     const previous = this.orphanJobs.get(jobId);
-    const meta = this.store.getMeta(jobId) ?? previous;
+    let meta = this.store.getMeta(jobId) ?? previous;
     if (!meta) return;
+    let alive = meta.status === "running" && this.isJobAlive(meta);
+    if (meta.status === "running" && !alive) {
+      meta = this.store.getMeta(jobId) ?? meta;
+      alive = meta.status === "running" && this.isJobAlive(meta);
+    }
+    this.forgetOrphan(previous ?? meta);
     if (meta.status !== "running") {
-      this.forgetOrphan(previous ?? meta);
+      if (this.waitBridge.hasRunningRecord(jobId)) this.waitBridge.writeTerminal(this.briefForMeta(meta));
       return;
     }
-    if (this.workerAlive(meta) || isProcessAlive(meta.owner_pid, meta.owner_identity)) {
+    if (alive) {
       try { meta.cwd = fs.realpathSync.native(meta.cwd); } catch { meta.cwd = path.resolve(meta.cwd); }
       this.orphanJobs.set(jobId, meta);
       this.activeByCwd.set(this.workspaceKey(meta), jobId);
@@ -916,38 +1032,52 @@ export class JobManager {
       return;
     }
 
-    const latest = this.store.getMeta(jobId);
-    this.forgetOrphan(previous ?? meta);
-    if (latest && latest.status !== "running") return;
+    const summary: (JobBrief & { finished_at?: string }) | undefined = this.store.getSummary(jobId);
+    if (summary && summary.status !== "running") {
+      const finishedAt = summary.finished_at ?? new Date(Date.parse(meta.created_at) + summary.duration_ms).toISOString();
+      Object.assign(meta, {
+        status: summary.status, exit_code: summary.exit_code, duration_ms: summary.duration_ms, error: summary.error,
+        session_id: summary.session_id ?? meta.session_id, warnings: mergeWarnings(meta.warnings, summary.warnings),
+        finished_at: finishedAt, updated_at: finishedAt, phase: summary.phase, last_error: summary.last_error,
+        current_activity: summary.current_activity, review_result: summary.review_result,
+        has_turn_diff: summary.has_turn_diff, has_reasoning: summary.has_reasoning,
+        usage: summary.usage, turn_usage: summary.turn_usage, session_usage: summary.session_usage,
+      });
+      this.store.writeMeta(meta);
+      this.waitBridge.writeTerminal(summary);
+      return;
+    }
     meta.status = "failed";
     meta.finished_at = new Date().toISOString();
     meta.updated_at = meta.finished_at;
     meta.duration_ms = Math.max(0, Date.now() - Date.parse(meta.created_at));
     meta.error = "Supervisor disconnected and worker is no longer alive; exit status is unavailable";
     meta.current_activity = "interrupted";
-    const brief = this.briefFromStoredMeta(meta, true);
+    const recovered = this.recoverLogDiagnostics(jobId, true, true);
+    const brief = this.briefFromStoredMeta(meta, true, recovered);
     if (brief.session_id && !meta.session_id) meta.session_id = brief.session_id;
     if (brief.warnings?.length) meta.warnings = mergeWarnings(meta.warnings, brief.warnings);
-    if (brief.last_message_truncated) {
-      const recovered = this.recoverLogDiagnostics(jobId, true);
-      if (recovered.lastMessage) {
-        try {
-          this.store.writeLastMessage(jobId, recovered.lastMessage);
+    if (recovered.lastMessage) {
+      try {
+        this.store.writeLastMessage(jobId, recovered.lastMessage);
+        if (brief.last_message_truncated) {
           const filePath = this.store.artifactPath(jobId, "last-message.md");
           brief.last_message_file = filePath;
           brief.hint = [
             brief.hint,
-            `last_message truncated; full reply saved at ${filePath} (or call worker_inspect(job_id, section='last_message')).`,
+            truncatedMessageHint(filePath),
           ].filter(Boolean).join("\n");
-        } catch { /* Best-effort partial reply persistence during crash recovery. */ }
-      }
+        }
+      } catch { /* Best-effort partial reply persistence during crash recovery. */ }
     }
     if (meta.kind === "send" && meta.conversation_id && meta.session_id) {
       try {
+        const sends = this.store.queryRuns({ conversationId: meta.conversation_id, sessionId: meta.session_id, limit: Infinity })
+          .filter((run) => run.kind === "send").length;
         this.bindingStore.update(meta.conversation_id, (binding) => binding.session_id === meta.session_id
           ? {
               ...binding,
-              turn_count: Math.max(binding.turn_count, meta.turn_number),
+              turn_count: Math.max(binding.turn_count, sends),
               latest_job_id: binding.latest_job_id || jobId,
               last_session_turn_job_id: binding.last_session_turn_job_id || jobId,
               updated_at: meta.finished_at!,
@@ -974,11 +1104,13 @@ export class JobManager {
     if (!active.meta.conversation_id) return;
     this.bindingStore.update(active.meta.conversation_id, (binding) => ({
       ...binding, latest_job_id: active.meta.job_id,
-      ...(binding.session_id === active.meta.session_id ? { last_session_turn_job_id: active.meta.job_id } : {}),
+      ...(binding.session_id === active.meta.session_id ? {
+        last_session_turn_job_id: active.meta.job_id, last_permission_mode: active.meta.permission_mode,
+      } : {}),
       ...(active.meta.session_usage && binding.session_id === active.meta.session_id ? {
         last_session_usage: active.meta.session_usage, last_session_usage_job_id: active.meta.job_id,
       } : {}),
-      last_permission_mode: active.meta.permission_mode, updated_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
     }));
   }
 
@@ -1017,30 +1149,43 @@ export class JobManager {
     active.meta.updated_at = active.meta.last_activity_at;
     const prevPhase = active.meta.phase;
     if (event) {
-      if (["command", "file_change", "reasoning", "agent_message", "turn_completed"].includes(event.kind) && active.meta.phase === "reconnecting") {
+      if (["command", "mcp_tool_call", "file_change", "reasoning", "agent_message", "turn_completed"].includes(event.kind) && active.meta.phase === "reconnecting") {
         active.meta.last_error = undefined;
       }
       switch (event.kind) {
+        case "mcp_tool_call":
         case "command": {
-          const command = event.command ?? "command";
+          const mcp = event.kind === "mcp_tool_call";
+          const name = mcp ? event.tool ?? "mcp_tool" : event.command ?? "command";
+          const command = mcp ? name : formatCommandForActivity(name);
+          const activity = mcp ? `mcp: ${name}` : `running: ${command.replace(/\s+/g, " ")}`;
+          let key = (mcp ? "mcp:" : "cmd:") + (event.itemId ?? name);
           const completed = event.exitCode !== undefined || /^(completed|failed|cancelled|item\.completed)$/i.test(event.status ?? "");
           if (completed) {
-            const key = event.itemId ?? [...active.activeCommands].find(([, value]) => value.command === command)?.[0]
-              ?? active.activeCommands.keys().next().value;
-            if (key !== undefined) active.activeCommands.delete(key);
+            if (!mcp && !event.itemId && !active.activeCommands.has(key)) {
+              const commands = [...active.activeCommands].filter(([id]) => id.startsWith("cmd:"));
+              key = commands.find(([, value]) => value.activity === activity)?.[0] ?? commands[0]?.[0] ?? key;
+            }
+            active.activeCommands.delete(key);
           } else {
-            const phase = /\b(vitest|jest|pytest|playwright|mocha|ava|tap|cargo\s+test|go\s+test|node\s+--test|npm\s+test|pnpm\s+test|yarn\s+test|bun\s+test)\b/i.test(command) ? "testing"
-              : /\bapply_patch\b/i.test(command) ? "editing" : "executing";
-            active.activeCommands.set(event.itemId ?? command, { command, phase });
+            active.activeCommands.set(key, { activity, phase: mcp ? "executing" : commandPhase(command) });
           }
           const current = [...active.activeCommands.values()].at(-1);
           active.meta.phase = current?.phase ?? "thinking";
-          active.meta.current_activity = current ? `running: ${current.command}`.slice(0, 300) : "thinking";
+          active.meta.current_activity = current?.activity.slice(0, 300) ?? "thinking";
           break;
         }
-        case "file_change": active.meta.phase = "editing"; active.meta.current_activity = `editing: ${event.files?.join(", ") ?? "files"}`.slice(0, 300); break;
-        case "reasoning": active.meta.phase = "thinking"; active.meta.current_activity = "thinking"; break;
-        case "agent_message": active.meta.phase = "responding"; active.meta.current_activity = "responding"; break;
+        case "file_change":
+          active.meta.phase = "editing";
+          active.meta.current_activity = `editing: ${formatEditedFilesForActivity(event.files, active.meta.cwd)}`.slice(0, 300);
+          break;
+        case "reasoning":
+        case "agent_message":
+          if (!active.activeCommands.size) {
+            active.meta.phase = event.kind === "reasoning" ? "thinking" : "responding";
+            active.meta.current_activity = active.meta.phase;
+          }
+          break;
         case "turn_started": active.meta.phase = "preparing"; active.meta.current_activity = "working"; break;
         case "turn_completed": active.meta.phase = "finalizing"; active.meta.current_activity = "finalizing workspace evidence"; break;
         case "error": case "turn_failed":
@@ -1106,18 +1251,13 @@ export class JobManager {
     if (this.closing) throw new Error("Supervisor is shutting down");
     this.reconcileOrphans();
     const convJob = this.activeByConversation.get(conversationId);
-    if (convJob) {
+    const busyJob = convJob ?? this.activeByCwd.get(cwd);
+    if (busyJob) {
+      const scope = convJob ? `Conversation "${conversationId}"` : `Working directory "${cwd}"`;
+      const command = this.waitBridge.awaitCommand(busyJob);
       throw new Error(
-        `Conversation "${conversationId}" already has an active turn running (job: ${convJob}). ` +
-          `await_command: ${this.waitBridge.awaitCommand(convJob)}. ` +
-          "Wait for it with worker_wait or abort it with worker_cancel before sending another turn.",
-      );
-    }
-    const cwdJob = this.activeByCwd.get(cwd);
-    if (cwdJob) {
-      throw new Error(
-        `Working directory "${cwd}" already has an active turn running (job: ${cwdJob}). ` +
-          `await_command: ${this.waitBridge.awaitCommand(cwdJob)}. ` +
+        `${scope} already has an active turn running (job: ${busyJob}). ` +
+          (command ? `await_command: ${command}. ` : "") +
           "Wait for it with worker_wait or abort it with worker_cancel before sending another turn.",
       );
     }
@@ -1146,10 +1286,12 @@ export class JobManager {
       if (binding?.latest_job_id || binding?.last_job_id) return binding.latest_job_id || binding.last_job_id;
       throw new Error(`No job found for conversation "${trimmedConv}"`);
     }
+    const jobs = this.store.listRuns(Infinity);
+    const conversations = new Set([...jobs, ...this.bindingStore.list()].map((row) => row.conversation_id ?? `cwd:${row.cwd}`));
+    if (conversations.size > 1) throw new Error("job_id or conversation_id is required when multiple conversations exist.");
     const activeIds = [...this.activeJobs.keys(), ...this.orphanJobs.keys()];
     if (activeIds.length === 1) return activeIds[0];
-    const jobs = this.store.listRuns(Infinity);
-    if (jobs.length && new Set(jobs.map((meta) => meta.conversation_id)).size === 1) return jobs[0].job_id;
+    if (jobs.length) return jobs[0].job_id;
     throw new Error(
       "job_id is required (no single active job could be inferred for this conversation).",
     );
@@ -1222,7 +1364,7 @@ export class JobManager {
       worker: active.meta.worker,
       session_id: active.meta.session_id,
       cwd: active.meta.cwd,
-      turn_count: active.resumedSession ? Math.max(prev?.turn_count ?? 0, active.meta.turn_number) : active.meta.turn_number,
+      turn_count: active.resumedSession && prev?.session_id === active.meta.session_id ? prev.turn_count : 1,
       latest_job_id: active.meta.job_id,
       last_permission_mode: active.meta.permission_mode,
       last_network_access: active.networkAccess,
@@ -1275,9 +1417,21 @@ export class JobManager {
     this.assertNotBusy(params.conversationId, workspace);
     const jobId = this.store.createJobId();
     const locks: FileLock[] = [];
+    let existingBinding: SessionBinding | undefined;
+    let turnNumber = 1;
     try {
       for (const key of [`cwd:${workspace}`, `conversation:${params.conversationId}`]) {
         locks.push(this.acquireSlotLock(key));
+      }
+      const binding = params.useExistingBinding ? this.bindingStore.get(params.conversationId) : undefined;
+      if (binding?.worker === driver.name && driver.capabilities?.resume !== false) {
+        if (driver.name === "codex" && binding.cwd !== params.cwd) {
+          throw new Error(`Paired session "${binding.session_id}" is bound to "${binding.cwd}", but cwd is "${params.cwd}". ` +
+            `Codex resume stays in its original cwd; pass cwd="${binding.cwd}", or pass ${params.kind === "review" ? "fresh_session=true" : "new_session=true"} to start a new session.`);
+        }
+        existingBinding = binding;
+        const turns = this.store.queryRuns({ conversationId: params.conversationId, sessionId: binding.session_id, limit: Infinity });
+        turnNumber = turns.reduce((latest, turn) => Math.max(latest, turn.turn_number), binding.turn_count) + 1;
       }
     } catch (err) {
       for (const lock of locks) lock.release();
@@ -1290,15 +1444,16 @@ export class JobManager {
     // Reserve synchronously, before snapshotting, resume drift checks, or spawning.
     this.activeByCwd.set(workspace, jobId);
     this.activeByConversation.set(params.conversationId, jobId);
-    const existingBinding = params.useExistingBinding ? this.bindingStore.get(params.conversationId) : undefined;
-    const resume = Boolean(existingBinding && existingBinding.worker === driver.name && driver.capabilities?.resume !== false);
-    const sessionId = resume ? existingBinding!.session_id : undefined;
-    const parentJobId = resume ? existingBinding!.latest_job_id || existingBinding!.last_job_id : undefined;
+    const resume = Boolean(existingBinding);
+    const sessionId = existingBinding?.session_id;
+    const parentJobId = existingBinding?.latest_job_id || existingBinding?.last_job_id;
     const sessionUsageBaseline = resume && existingBinding?.last_session_usage &&
       existingBinding.session_id === sessionId && existingBinding.last_session_usage_job_id ===
         (existingBinding.last_session_turn_job_id ?? existingBinding.latest_job_id ?? existingBinding.last_job_id)
       ? existingBinding.last_session_usage : undefined;
-    const turnNumber = resume ? existingBinding!.turn_count + 1 : 1;
+    const defaultCapability = driver.name === "codex" || !driver.capabilities;
+    const supportsModel = driver.capabilities?.model ?? defaultCapability;
+    const supportsEffort = driver.capabilities?.reasoningEffort ?? defaultCapability;
     const now = new Date().toISOString();
     const timeoutSec = params.timeoutSeconds ?? this.config.defaultTimeoutSeconds;
     const idleTimeoutSec = params.idleTimeoutSeconds ?? this.config.defaultIdleTimeoutSeconds;
@@ -1310,7 +1465,7 @@ export class JobManager {
       workspace_root: workspace,
       status: "running",
       permission_mode: params.permissionMode,
-      reasoning_effort: params.reasoningEffort,
+      reasoning_effort: supportsEffort ? params.reasoningEffort : undefined,
       allowed_paths: params.allowedPaths ? [...params.allowedPaths] : undefined,
       binding_origin: params.bindingOrigin,
       owner_pid: process.pid,
@@ -1320,7 +1475,7 @@ export class JobManager {
       phase: "preparing",
       timeout_seconds: timeoutSec,
       idle_timeout_seconds: idleTimeoutSec,
-      model: params.model,
+      model: !supportsModel ? undefined : driver.name === "codex" ? resolveEffectiveCodexModel(params.model, params.extraArgs) : params.model,
       conversation_id: params.conversationId,
       session_id: sessionId,
       parent_job_id: parentJobId,
@@ -1411,7 +1566,7 @@ export class JobManager {
         };
         driver.validateRequest?.(runRequest);
         if (params.kind === "review") this.updateLatestJob(active);
-        this.recordResumedLaunch(params.conversationId, existingBinding, sessionId, jobId, turnNumber, params.persistBinding, resume);
+        this.recordResumedLaunch(existingBinding, jobId, params.persistBinding);
         this.startDriverForActive(active, runRequest);
       } catch (err) {
         active.settled = true;
@@ -1521,21 +1676,17 @@ export class JobManager {
   }
 
   private recordResumedLaunch(
-    conversationId: string,
-    existingBinding: SessionBinding | undefined,
-    sessionId: string | undefined,
+    paired: SessionBinding | undefined,
     jobId: string,
-    turnNumber: number,
     persistBinding: boolean,
-    resume: boolean,
   ): void {
-    if (!resume || !existingBinding || existingBinding.session_id !== sessionId) return;
-    this.bindingStore.update(conversationId, (binding) => binding.session_id === sessionId
+    if (!paired) return;
+    this.bindingStore.update(paired.conversation_id, (binding) => binding.session_id === paired.session_id
       ? {
           ...binding,
           last_session_turn_job_id: jobId,
           ...(persistBinding ? {
-            turn_count: Math.max(binding.turn_count, turnNumber),
+            turn_count: binding.turn_count + 1,
             latest_job_id: jobId,
           } : {}),
         }
@@ -1616,6 +1767,12 @@ export class JobManager {
   }): void {
     const jobId = active.meta.job_id;
     let spawned = false;
+    const markTruncated = () => {
+      if (active.meta.logs_truncated) return;
+      active.meta.logs_truncated = true;
+      active.meta.updated_at = new Date().toISOString();
+      this.store.writeMeta(active.meta);
+    };
     const handle = active.driver.start(
       runRequest,
       {
@@ -1644,16 +1801,18 @@ export class JobManager {
             );
           }
         },
+        onLineTruncated: () => {
+          try {
+            markTruncated();
+            this.store.appendEventLine(jobId, JSON.stringify({ type: "warning", message: "...(oversized JSONL line truncated)" }));
+          } catch (err) { console.error("[commandcodex] line truncation persistence failed:", err); }
+        },
         onStdoutLine: (line) => {
           this.resetIdleTimer(active);
           this.recordActivity(active);
           try {
             const appendResult = this.store.appendEventLine(jobId, line);
-            if (appendResult.truncated && !active.meta.logs_truncated) {
-              active.meta.logs_truncated = true;
-              active.meta.updated_at = new Date().toISOString();
-              this.store.writeMeta(active.meta);
-            }
+            if (appendResult.truncated) markTruncated();
           } catch (err) {
             console.error(
               `[commandcodex] appendEventLine error for ${jobId}:`,
@@ -1677,8 +1836,9 @@ export class JobManager {
                 metaChanged = true;
               }
             }
-            if (active.parser.getSnapshot().isolatedBwrapDetected && !active.meta.warnings?.includes(ISOLATED_BWRAP_WARNING)) {
-              active.meta.warnings = mergeWarnings(active.meta.warnings, [ISOLATED_BWRAP_WARNING]);
+            const warnings = parserWarnings(active.parser.getSnapshot());
+            if (warnings.some((warning) => !active.meta.warnings?.includes(warning))) {
+              active.meta.warnings = mergeWarnings(active.meta.warnings, warnings);
               metaChanged = true;
             }
             if (metaChanged) {
@@ -1701,11 +1861,7 @@ export class JobManager {
           this.recordStderr(active, chunk);
           try {
             const appendResult = this.store.appendStderr(jobId, chunk);
-            if (appendResult.truncated && !active.meta.logs_truncated) {
-              active.meta.logs_truncated = true;
-              active.meta.updated_at = new Date().toISOString();
-              this.store.writeMeta(active.meta);
-            }
+            if (appendResult.truncated) markTruncated();
           } catch (err) {
             console.error(
               `[commandcodex] appendStderr error for ${jobId}:`,
@@ -1787,12 +1943,13 @@ export class JobManager {
         this.bindingStore.update(meta.conversation_id, (binding) => ({
           ...binding,
           latest_job_id: meta.job_id,
-          ...(binding.session_id === meta.session_id ? { last_session_turn_job_id: meta.job_id } : {}),
-          last_permission_mode: meta.permission_mode,
+          ...(binding.session_id === meta.session_id ? {
+            last_session_turn_job_id: meta.job_id, last_permission_mode: meta.permission_mode,
+          } : {}),
           updated_at: new Date().toISOString(),
         }));
       }
-      this.recordResumedLaunch(params.conversationId, existingBinding, sessionId, jobId, meta.turn_number, params.persistBinding, resume);
+      this.recordResumedLaunch(existingBinding, jobId, params.persistBinding);
 
       const codexBin = this.config.codexBin;
       const runnerEnv: NodeJS.ProcessEnv = {
@@ -2120,8 +2277,11 @@ export class JobManager {
 
       const finishedAt = new Date().toISOString();
       if (status === "running") {
-        status =
-          exitResult.error || exitResult.exitCode !== 0 || snap.turnFailed ? "failed" : "completed";
+        if (exitResult.error || exitResult.exitCode !== 0 || snap.turnFailed) status = "failed";
+        else if (active.driver.capabilities?.requireTurnCompleted && !snap.turnCompleted) {
+          status = "failed";
+          active.meta.error = "Worker exited 0 without completing a turn";
+        } else status = "completed";
       }
 
       active.meta.status = status;
@@ -2131,19 +2291,14 @@ export class JobManager {
       active.meta.duration_ms = durationMs;
       active.meta.exit_code = exitResult.exitCode;
       active.meta.signal = exitResult.signal;
-      if (exitResult.error && !active.meta.error) {
-        active.meta.error = exitResult.error;
-      } else if (
-        status === "failed" &&
-        !active.meta.error &&
-        snap.errors.length > 0
-      ) {
-        active.meta.error = snap.errors[snap.errors.length - 1];
-      }
+      active.meta.error ??= exitResult.error;
       const reconnectError = active.lastReconnectError ?? snap.lastReconnectError;
       const errors = snap.errors.length ? snap.errors
         : (status === "failed" || status === "timed_out") && reconnectError ? [reconnectError] : undefined;
-      if (status === "failed" && !active.meta.error) active.meta.error = errors?.at(-1);
+      if (status === "completed" && !errors?.length) active.meta.last_error = undefined;
+      if (status === "failed" && !active.meta.error) {
+        active.meta.error = errors?.at(-1) ?? this.readStderrTail(active.meta.job_id, 3)?.join("\n").slice(-400);
+      }
 
       const fullMessage =
         snap.lastAgentMessage ||
@@ -2179,7 +2334,8 @@ export class JobManager {
         const after = await collectWorkspaceSnapshot(active.meta.cwd);
         gitEvidence = await collectGitEvidence(active.meta.cwd);
         gitEvidence.repo_dirty_count = gitEvidence.changed_files?.length ?? 0;
-        gitEvidence.turn_changed_files = active.before ? await collectTurnChangedFiles(active.before, after) : undefined;
+        const turnChangeErrors: string[] = [];
+        gitEvidence.turn_changed_files = active.before ? await collectTurnChangedFiles(active.before, after, turnChangeErrors) : undefined;
         gitEvidence.turn_baseline_ref = active.meta.turn_baseline_ref;
         const touched = after.root
           ? await collectTouchedIgnoredFiles(after.root, active.meta.cwd, snap.filesTouched)
@@ -2192,11 +2348,12 @@ export class JobManager {
         if (removed.length) gitEvidence.removed_untracked_files = removed;
         const removedSet = new Set(removed);
         if (gitEvidence.turn_changed_files || touched.ignored.length || outsideRepo.length) {
+          const repoRoot = active.before?.root ?? active.meta.cwd;
           gitEvidence.unexpected_changed_files = findUnexpectedChangedFiles([
             ...(gitEvidence.turn_changed_files ?? []),
             ...touched.ignored, ...outsideRepo,
           ].filter((file) => !removedSet.has(file)), active.meta.allowed_paths,
-          path.relative(active.before?.root ?? active.meta.cwd, active.meta.cwd).replaceAll(path.sep, "/"));
+          path.relative(repoRoot, active.meta.cwd).replaceAll(path.sep, "/"), repoRoot);
         }
         if (gitEvidence.turn_changed_files) {
           const excluded = new Set([...touched.ignored, ...outsideRepo]);
@@ -2214,7 +2371,7 @@ export class JobManager {
             } catch (err) { artifactErrors.push(`writeTurnPatch failed: ${err instanceof Error ? err.message : String(err)}`); }
           }
         }
-        const snapshotErrors = [active.before?.error, after.error].filter(Boolean);
+        const snapshotErrors = [active.before?.error, after.error, ...turnChangeErrors].filter(Boolean);
         if (snapshotErrors.length) gitEvidence.error = [gitEvidence.error, ...snapshotErrors].filter(Boolean).join("; ");
         if (active.persistBinding && active.meta.session_id) {
           try { this.persistBindingRecord(active, after.error ? undefined : fingerprintSnapshot(after)); }
@@ -2270,13 +2427,10 @@ export class JobManager {
       if (lastMessageFile) {
         resumeHint = [
           resumeHint,
-          `last_message truncated; full reply saved at ${lastMessageFile} (or call worker_inspect(job_id, section='last_message')).`,
+          truncatedMessageHint(lastMessageFile),
         ].filter(Boolean).join("\n");
       }
-      const warnings = mergeWarnings(
-        active.meta.warnings,
-        snap.isolatedBwrapDetected ? [ISOLATED_BWRAP_WARNING] : undefined,
-      );
+      const warnings = mergeWarnings(active.meta.warnings, parserWarnings(snap));
       if (warnings) active.meta.warnings = warnings;
       if (warnings?.includes(ISOLATED_BWRAP_WARNING)) {
         resumeHint = [resumeHint, ISOLATED_BWRAP_HINT].filter(Boolean).join("\n");
@@ -2411,12 +2565,10 @@ export class JobManager {
     const snap = active.parser.getSnapshot();
     const sessionId = active.meta.session_id ?? snap.sessionId;
     const takeover = sessionId ? active.driver.takeoverCommand(sessionId, active.meta.cwd) : "";
-    const warnings = mergeWarnings(
-      active.meta.warnings,
-      snap.isolatedBwrapDetected ? [ISOLATED_BWRAP_WARNING] : undefined,
-    );
+    const warnings = mergeWarnings(active.meta.warnings, parserWarnings(snap));
+    const awaitCommand = this.waitBridge.awaitCommand(active.meta.job_id);
     const hint = [
-      "Still running. For zero-polling wakeup, run await_command in background (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=300) and wait for completion; or call worker_wait later.",
+      awaitCommand ? RUNNING_HINT : WAIT_HINT,
       warnings?.includes(ISOLATED_BWRAP_WARNING) ? ISOLATED_BWRAP_HINT : undefined,
     ].filter(Boolean).join("\n");
     return {
@@ -2442,13 +2594,27 @@ export class JobManager {
       errors: snap.errors.length > 0 ? snap.errors : undefined,
       takeover_command: takeover || undefined,
       watch_command: `commandcodex watch ${active.meta.job_id}`,
-      await_command: this.waitBridge.awaitCommand(active.meta.job_id),
+      ...(awaitCommand && { await_command: awaitCommand }),
       artifacts_dir: this.store.runDir(active.meta.job_id),
       hint,
     };
   }
 
-  private recoverLogDiagnostics(jobId: string, includeFullDiagnostics: boolean): {
+  private readStderrTail(jobId: string, limit: number): string[] | undefined {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(this.store.artifactPath(jobId, "stderr.log"), "r");
+      const size = fs.fstatSync(fd).size;
+      const buffer = Buffer.alloc(Math.min(size, 16_384));
+      const bytes = fs.readSync(fd, buffer, 0, buffer.length, size - buffer.length);
+      const content = buffer.toString("utf8", 0, bytes).slice(-4000);
+      const lines = content.split(/\r\n?|\n/).map((line) => line.trim()).filter(Boolean);
+      return lines.length ? lines.slice(-limit) : undefined;
+    } catch { return undefined; }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+
+  private recoverLogDiagnostics(jobId: string, includeFullDiagnostics: boolean, includeReconnectError: boolean): {
     commandsRun: string[];
     recentActivity?: string[];
     stderrTail?: string[];
@@ -2478,43 +2644,32 @@ export class JobManager {
           const actLimit = includeFullDiagnostics ? 15 : 3;
           const uniqueActivity = [...new Set(snap.recentActivity)].slice(-actLimit).map((a) => clipLabel(a, 140));
           if (uniqueActivity.length) recentActivity = uniqueActivity;
-          if (snap.isolatedBwrapDetected) warnings = ["isolated_bwrap_run_detected"];
+          warnings = parserWarnings(snap);
           if (snap.errors.length) errors = snap.errors;
-          else if (snap.lastReconnectError) errors = [snap.lastReconnectError];
+          else if (includeReconnectError && snap.lastReconnectError) errors = [snap.lastReconnectError];
           lastMessage = snap.lastAgentMessage;
           sessionId = snap.sessionId;
         }
       }
     } catch { /* Best-effort recovery from persisted event logs. */ }
 
-    let stderrTail: string[] | undefined;
-    if (includeFullDiagnostics) {
-      try {
-        const stderrPath = this.store.artifactPath(jobId, "stderr.log");
-        if (fs.existsSync(stderrPath)) {
-          const stderr = this.store.readArtifact(jobId, "stderr", { tailLines: 15, maxChars: 4000 });
-          const lines = stderr.content.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
-            .slice(-15).map((line) => clipLabel(line, 200));
-          if (lines.length) stderrTail = lines;
-        }
-      } catch { /* Best-effort recovery from persisted stderr log. */ }
-    }
+    const stderrTail = includeFullDiagnostics ? this.readStderrTail(jobId, 15)?.map((line) => clipLabel(line, 200)) : undefined;
     return { commandsRun, recentActivity, stderrTail, warnings, errors, lastMessage, sessionId };
   }
 
-  private briefFromStoredMeta(meta: JobMeta, includeFullDiagnostics = false): JobBrief {
-    const recovered = (meta.status === "running" || includeFullDiagnostics)
-      ? this.recoverLogDiagnostics(meta.job_id, includeFullDiagnostics)
-      : { commandsRun: [] as string[], warnings: undefined };
+  private briefFromStoredMeta(meta: JobMeta, includeFullDiagnostics = false,
+    recovered = (meta.status === "running" || includeFullDiagnostics)
+      ? this.recoverLogDiagnostics(meta.job_id, includeFullDiagnostics, meta.status === "failed" || meta.status === "timed_out")
+      : { commandsRun: [] as string[], warnings: undefined },
+  ): JobBrief {
     const sessionId = meta.session_id ?? recovered.sessionId;
     const boundedMsg = includeFullDiagnostics && recovered.lastMessage
       ? truncateHeadAtBoundary(recovered.lastMessage, this.config.maxBriefChars ?? DEFAULT_MAX_BRIEF_CHARS)
       : undefined;
     const warnings = mergeWarnings(meta.warnings, recovered.warnings);
+    const awaitCommand = meta.status === "running" ? this.waitBridge.awaitCommand(meta.job_id) : undefined;
     const hint = [
-      meta.status === "running"
-        ? "Still running. For zero-polling wakeup, run await_command in background (WaitMsBeforeAsync=500, NotificationTimeoutSeconds=300) and wait for completion; or call worker_wait later."
-        : undefined,
+      meta.status === "running" ? (awaitCommand ? RUNNING_HINT : WAIT_HINT) : undefined,
       warnings?.includes(ISOLATED_BWRAP_WARNING) ? ISOLATED_BWRAP_HINT : undefined,
     ].filter(Boolean).join("\n") || undefined;
     return {
@@ -2547,7 +2702,7 @@ export class JobManager {
         ? this.resolveTakeoverCommand(meta.worker, sessionId, meta.cwd)
         : undefined,
       watch_command: `commandcodex watch ${meta.job_id}`,
-      await_command: meta.status === "running" ? this.waitBridge.awaitCommand(meta.job_id) : undefined,
+      ...(awaitCommand && { await_command: awaitCommand }),
       artifacts_dir: this.store.runDir(meta.job_id),
       hint,
     };

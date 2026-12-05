@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { ProgressNotification } from "@modelcontextprotocol/sdk/types.js";
 import type { JobBrief } from "../types.js";
 
@@ -28,6 +29,6 @@ export function createProgressReporter(extra: ProgressExtra, now = Date.now) {
   };
   return { onProgress, async close(): Promise<void> {
     closed = true;
-    await Promise.allSettled([...pending]);
+    if (pending.size) await Promise.race([Promise.allSettled(pending), delay(50, undefined, { ref: false })]);
   } };
 }

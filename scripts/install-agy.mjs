@@ -47,14 +47,9 @@ function installCliSymlink() {
   const localBin = path.join(os.homedir(), ".local", "bin");
   fs.mkdirSync(localBin, { recursive: true });
   const linkPath = path.join(localBin, "commandcodex");
-  try {
-    const stat = fs.lstatSync(linkPath);
-    if (stat.isSymbolicLink() || stat.isFile()) {
-      fs.unlinkSync(linkPath);
-    }
-  } catch {
-    // Link does not exist yet.
-  }
+  const stat = fs.lstatSync(linkPath, { throwIfNoEntry: false });
+  if (stat && !stat.isSymbolicLink()) throw new Error(`Refusing to overwrite an existing non-symlink at ${linkPath}`);
+  if (stat) fs.unlinkSync(linkPath);
   fs.symlinkSync(distEntry, linkPath);
   console.log(`[install] Symlinked CLI: ${linkPath} -> ${distEntry}`);
 }
@@ -62,6 +57,10 @@ function installCliSymlink() {
 function expandHome(value) {
   if (value === "~") return os.homedir();
   return value.startsWith("~/") ? path.join(os.homedir(), value.slice(2)) : value;
+}
+
+function shellQuote(value) {
+  return /^[a-zA-Z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
 function installEnv(permissionMode) {
@@ -107,6 +106,11 @@ function buildStagedPlugin(permissionMode) {
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "commandcodex-plugin-"));
   const stagedPlugin = path.join(stagingRoot, "commandcodex");
   fs.cpSync(pluginSrc, stagedPlugin, { recursive: true });
+  const hooksFile = path.join(stagedPlugin, "hooks.json");
+  const hooks = JSON.parse(fs.readFileSync(hooksFile, "utf8"), (key, value) =>
+    key === "command" && typeof value === "string" && value.startsWith("node ")
+      ? shellQuote(process.execPath) + value.slice(4) : value);
+  fs.writeFileSync(hooksFile, JSON.stringify(hooks, null, 2) + "\n");
   const envBlock = installEnv(permissionMode);
 
   const serverConfig = {

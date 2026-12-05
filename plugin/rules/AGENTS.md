@@ -12,8 +12,8 @@
   - 不主动把 Codex 的 `reasoning` 和冗长官僚辩解拉入 AGY 主对话，不轻信其主动提出的“防御性加抽象/加校验层”建议（除非有真机故障证据，一律由 AGY 拍板）；
   - 每轮合入前扫一遍 `turn_diff`，清掉废话/留痕注释、多余 `try/catch`、无意义哈希校验或绕开设计系统的硬编码样式，绝不让坏习惯沉淀进 git 成为后续先验。
 - 一条 conversation 持续绑定一个 Codex 会话，串行派工；不要启动并行子代理或绕过插件直接启动第二个 Codex。
-- **全量配置默认继承（零擅自降配）**：`worker_send` 默认**省略 `permission_mode`、`model`、`reasoning_effort`**，完整沿用用户本机 `~/.codex/config.toml` 配置（例如用户配好的 full access、模型与思考强度）；除非用户明确要求覆盖，AGY 不得自作主张降权限或降思考强度。若在 `workspace-write` 开启 `network_access:true`，须知其同时放行一般网络与回环。
-- 中大型任务用 `async:true` 或 `wait_seconds:0` 快速派发，通过 `await_command` 后台完成通知接回结果（操作见 cli-supervisor），不盲设定时器、不快速轮询。`timeout_seconds` 默认 3600（0 关闭墙钟），`idle_timeout_seconds` 默认 0（可显式设 600）。
+- **全量配置默认继承与只读讨论例外**：编码回合 `worker_send` 默认**省略 `permission_mode`、`model`、`reasoning_effort`**，完整沿用用户本机 `~/.codex/config.toml` 配置（例如用户配好的 full access、模型与思考强度），不得自作主张降为 `workspace-write` 或降思考强度；**纯调研/架构讨论回合**推荐在 `worker_send` 显式传 `permission_mode: "read-only"` 获得 OS 级只读保护并保留会话缓存，下一轮编码省略 `permission_mode` 即可平滑恢复 `inherit`。若在 `workspace-write` 开启 `network_access:true`，须知其同时放行一般网络与回环。
+- 中大型任务用 `async:true` 或 `wait_seconds:0` 快速派发，通过 `await_command` 后台完成通知直接接回结果（`WaitMsBeforeAsync:500`，**省略 `NotificationTimeoutSeconds`**，不设盲定时唤醒、不快速轮询；操作见 cli-supervisor）。`timeout_seconds` 默认 3600（0 关闭墙钟），`idle_timeout_seconds` 默认 0（可显式设 600）。
 - 作业默认以独立进程运行（`COMMANDCODEX_DETACH_JOBS=true`），可跨宿主/MCP 重启存活；重启后按 `SessionStart` 提示的 `await_command`（或 `worker_wait`）无缝接续，异常硬中断会保留 `commands_run`、`recent_activity` 与 `stderr_tail`，且 `turn_number` 单调递增不重复。
-- 默认使用精简工具返回体（`detail:"compact"`，仅省略全仓无关脏文件列表、已完成作业命令明细与 `head_commit` 等冗余元数据，**不压缩任何对话上下文**；摘要上限 4800 字符按段落/行边界切分，全文落盘且被截断时直出 `last_message_file`）；按需再调 `worker_inspect`。`removed_untracked_files` 清理原有未跟踪文件不触发越界，`edited_ignored_files` 补报手工编辑的忽略文件（正常构建生成的 `.gitignore` 产物不触发越界）；`turn_usage` 为已知本轮增量，`session_usage` 为会话累计。
+- 默认使用精简工具返回体（`detail:"compact"`，仅省略全仓无关脏文件列表、已完成作业命令明细与 `head_commit` 等冗余元数据，**不压缩任何对话上下文**；透出生效 `model`；摘要上限 4800 字符按段落/行边界切分，被截断时优先用 `worker_inspect(section="last_message", max_chars=50000)` 或 `last_message_file` 读取全文）；按需再调 `worker_inspect`。`removed_untracked_files` 清理原有未跟踪文件不触发越界，`edited_ignored_files` 补报手工编辑的忽略文件（正常构建生成的 `.gitignore` 产物不触发越界）；`turn_usage` 为已知本轮增量，`session_usage` 为会话累计。
 - 最终通过与否始终由 AGY 按真实运行环境、真实 HTTP/E2E 和真实浏览器视觉截图判定，不轻信纯单测汇报。

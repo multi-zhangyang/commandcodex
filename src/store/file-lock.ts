@@ -193,8 +193,9 @@ function tryAcquireReclaimGuard(file: string, owner: Owner): boolean {
   const stat = fs.statSync(file, { throwIfNoEntry: false });
   if (!stat) return tryCreateLock(file, owner);
   const previous = readLockOwner(file);
-  const deadOwner = previous && Number.isSafeInteger(previous.pid) && !isProcessAlive(previous.pid, previous.pid_identity);
-  if (!deadOwner && Date.now() - stat.mtimeMs <= 5000) return false;
+  if (previous && Number.isSafeInteger(previous.pid) && previous.pid > 0) {
+    if (isProcessAlive(previous.pid, previous.pid_identity)) return false;
+  } else if (Date.now() - stat.mtimeMs <= 5000) return false;
   const current = fs.statSync(file, { throwIfNoEntry: false });
   if (current?.ino === stat.ino && current.dev === stat.dev && readLockOwner(file)?.token === previous?.token) unlinkIfPresent(file);
   return tryCreateLock(file, owner);

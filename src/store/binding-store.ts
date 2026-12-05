@@ -46,17 +46,26 @@ export class BindingStore {
   constructor(readonly filePath: string) {}
 
   private loadMap(preserveCorruption = false): Record<string, SessionBinding> {
-    if (!fs.existsSync(this.filePath)) {
-      return Object.create(null) as Record<string, SessionBinding>;
+    const map: Record<string, SessionBinding> = Object.create(null);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.filePath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return map;
+      if (preserveCorruption) throw err;
+      console.error(`[commandcodex] Failed to read bindings file (${this.filePath}):`, err);
+      return map;
     }
     try {
-      const raw = fs.readFileSync(this.filePath, "utf8");
       const parsed: unknown = JSON.parse(raw);
-      const entries = z.record(bindingSchema).parse(parsed);
-      for (const [key, binding] of Object.entries(entries)) {
-        if (key !== binding.conversation_id) throw new Error("Binding key does not match conversation_id");
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Expected a binding map");
+      let invalid = 0;
+      for (const [key, value] of Object.entries(parsed)) {
+        const binding = bindingSchema.safeParse(value);
+        if (binding.success && binding.data.conversation_id === key) map[key] = binding.data;
+        else invalid++;
       }
-      return Object.assign(Object.create(null), entries) as Record<string, SessionBinding>;
+      if (invalid) throw new Error(`Skipped ${invalid} invalid binding row(s)`);
     } catch (err) {
       console.error(
         `[commandcodex] Failed to read bindings file (${this.filePath}):`,
@@ -64,11 +73,10 @@ export class BindingStore {
       );
       if (preserveCorruption) {
         const backup = `${this.filePath}.corrupt-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
-        // Do not replace the original if preserving it fails (permissions, I/O errors, etc.).
         fs.copyFileSync(this.filePath, backup, fs.constants.COPYFILE_EXCL);
       }
-      return Object.create(null) as Record<string, SessionBinding>;
     }
+    return map;
   }
 
   private saveMap(map: Record<string, SessionBinding>): void {

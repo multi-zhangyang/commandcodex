@@ -76,7 +76,10 @@ export class GenericExecDriver implements WorkerDriver {
     });
     callbacks.onSpawned?.(child.pid);
 
-    const stdout = createBoundedLineReader(callbacks.onStdoutLine);
+    const stdout = createBoundedLineReader((line, truncated) => {
+      if (truncated) callbacks.onLineTruncated?.();
+      callbacks.onStdoutLine(line);
+    });
     let exited = false;
     let killTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;

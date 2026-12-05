@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { shellQuote } from "../src/drivers/shell-quote.js";
 
 function hook(name: string, input: unknown, env: Record<string, string> = {}) {
   const result = spawnSync(process.execPath, [path.resolve("plugin/hooks", name)], {
@@ -110,7 +111,7 @@ test("SessionStart offers one usable wait action for running jobs and the reply 
   fs.writeFileSync(path.join(waitDir, "jobs", "job-running.json"), '{"status":"running"}');
   const live = runningNotice();
   assert.match(live, /Active job phase: testing \(running: pytest\)/);
-  assert.match(live, /Resume waiting with await_command: node '.*wait dir\/wait\.mjs' job-running/);
+  assert.ok(live.includes(`Resume waiting with await_command: ${shellQuote(process.execPath)} ${shellQuote(waitScript)} job-running`));
   assert.doesNotMatch(live, /worker_wait/);
   fs.unlinkSync(waitScript);
   assertFallback(runningNotice());

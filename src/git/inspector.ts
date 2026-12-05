@@ -167,13 +167,20 @@ export async function collectWorkspaceSnapshot(cwd: string): Promise<WorkspaceSn
 export async function collectTurnChangedFiles(
   before: WorkspaceSnapshot,
   after: WorkspaceSnapshot,
+  errors?: string[],
 ): Promise<string[] | undefined> {
   if (!before.is_git_repo || !after.is_git_repo || before.error || after.error || before.root !== after.root) return undefined;
   const changed = new Set<string>();
-  if (before.baseline) {
-    const diff = await runGit(before.root!, ["diff", "--no-renames", "--name-only", "-z", before.baseline, "--"]);
-    if (!diff.ok) return undefined;
-    for (const file of diff.stdout.split("\0")) {
+  const ref = before.baseline ?? after.head;
+  if (ref) {
+    const result = await runGit(before.root!, before.baseline
+      ? ["diff", "--no-renames", "--name-only", "-z", ref, "--"]
+      : ["ls-tree", "-r", "--name-only", "-z", ref]);
+    if (!result.ok) {
+      errors?.push(result.error!);
+      return undefined;
+    }
+    for (const file of result.stdout.split("\0")) {
       if (file) changed.add(file);
     }
   }
@@ -411,12 +418,16 @@ function relativePath(value: string): string | undefined {
   return normalized.replace(/\/$/, "") || ".";
 }
 
-export function findUnexpectedChangedFiles(files: string[], allowedPaths?: string[], cwdRelativePrefix = ""): string[] | undefined {
+export function findUnexpectedChangedFiles(files: string[], allowedPaths?: string[], cwdRelativePrefix = "", repoRoot?: string): string[] | undefined {
   if (allowedPaths === undefined) return undefined;
   const prefix = relativePath(cwdRelativePrefix) ?? ".";
-  const allowed = allowedPaths.map(relativePath).filter((value): value is string => value !== undefined)
-    .map((value) => prefix === "." || value === prefix || value.startsWith(`${prefix}/`) ? value
-      : value === "." ? prefix : `${prefix}/${value}`);
+  const allowed = allowedPaths.flatMap((entry) => {
+    const absolute = path.isAbsolute(entry);
+    const value = relativePath(absolute && repoRoot ? path.relative(repoRoot, entry) : entry);
+    if (value === undefined) return [];
+    if (absolute || prefix === "." || value === prefix || value.startsWith(`${prefix}/`)) return [value];
+    return [value === "." ? prefix : `${prefix}/${value}`];
+  });
   return [...new Set(files.map((file) => relativePath(file) ?? file))].filter((file) =>
     relativePath(file) === undefined || !allowed.some((prefix) => prefix === "." || file === prefix || file.startsWith(`${prefix}/`))).sort();
 }
@@ -450,14 +461,14 @@ function runGitDiffStream(
     let stderr = "";
     const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("Turn diff timed out")); }, 15000);
     child.stdout.on("data", (chunk: Buffer) => {
-      if (bytes < maxBytes) {
-        const part = chunk.subarray(0, maxBytes - bytes);
-        chunks.push(part);
-        bytes += part.length;
-      }
-      if (chunk.length > 0 && bytes >= maxBytes) {
+      if (truncated) return;
+      if (bytes + chunk.length > maxBytes) {
+        chunks.push(chunk.subarray(0, maxBytes - bytes));
         truncated = true;
         child.kill("SIGTERM");
+      } else {
+        chunks.push(chunk);
+        bytes += chunk.length;
       }
     });
     child.stderr.setEncoding("utf8");
@@ -525,8 +536,8 @@ export async function collectTurnPatch(
   }
 
   for (const file of files) {
+    if (truncated) break;
     if (trackedSet.has(file)) continue;
-    if (remaining <= 0) { truncated = true; break; }
     if (Object.hasOwn(beforeUntracked, file)) {
       let removed = false;
       try { await fs.promises.lstat(path.join(root, file)); }

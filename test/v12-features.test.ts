@@ -14,6 +14,7 @@ import { DEFAULT_EXECUTOR_CHARTER, loadConfig } from "../src/config.js";
 import { buildCodexArgs, CodexExecDriver } from "../src/drivers/codex.js";
 import { DriverRegistry } from "../src/drivers/driver.js";
 import { GenericExecDriver } from "../src/drivers/generic.js";
+import { shellQuote } from "../src/drivers/shell-quote.js";
 import { collectWorkspaceSnapshot, fingerprintSnapshot } from "../src/git/inspector.js";
 import { formatTurnContract, JobManager, parseReviewResult, projectBriefForMcp, type ReviewInput, type SendInput } from "../src/jobs/manager.js";
 import { createMcpServer } from "../src/mcp/server.js";
@@ -213,7 +214,7 @@ test("detached job survives MCP server restart, keeps wait.mjs alive, re-attache
     async: true,
   });
   assert.equal(running.status, "running");
-  assert.match(running.await_command, /^node /);
+  assert.ok(running.await_command.startsWith(shellQuote(process.execPath) + " "));
 
   // Start wait.mjs BEFORE restarting MCP server 1.
   const waiter = exec("sh", ["-c", running.await_command], { timeout: 15000 });
@@ -520,6 +521,9 @@ test("stale lock reclamation serializes contenders and recovers an expired recla
   fs.writeFileSync(guard, JSON.stringify({ pid: process.pid, pid_identity: readProcessIdentity(process.pid) }));
   assert.throws(() => acquireFileLock(file, 0), /Resource is busy/);
   const expired = new Date(Date.now() - 6000);
+  fs.utimesSync(guard, expired, expired);
+  assert.throws(() => acquireFileLock(file, 0), /Resource is busy/);
+  fs.writeFileSync(guard, "{incomplete");
   fs.utimesSync(guard, expired, expired);
 
   const unlink = fs.unlinkSync;

@@ -6,11 +6,13 @@ import { promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { resolveGitRootSync } from "../git/inspector.js";
 import { activityFields } from "../jobs/activity.js";
+import { isJobHeartbeatAlive, readTerminalWaitBrief } from "../jobs/wait-bridge.js";
 import { buildAugmentedEnv, defaultWaitDir, readCodexConfigDefaults } from "../config.js";
 import type { DriverRegistry } from "../drivers/driver.js";
 import { JsonlStreamParser } from "../drivers/jsonl-parser.js";
 import { createDriverRegistry } from "../drivers/registry.js";
 import { BindingStore } from "../store/binding-store.js";
+import { isProcessAlive, isProcessGroupAlive } from "../store/file-lock.js";
 import { RunStore, aggregateConversationUsage, historyRow } from "../store/run-store.js";
 import type { AppConfig, ConversationUsageStats, JobBrief, JobMeta, ParsedEvent } from "../types.js";
 
@@ -51,6 +53,8 @@ function formatEventLine(ev: ParsedEvent, useColor: boolean, worker: string): st
     case "turn_failed":
     case "error":
       return color(ANSI.red, `[error] ${ev.text ?? "unknown error"}`, useColor);
+    case "warning":
+      return ev.text ? color(ANSI.yellow, `[warning] ${ev.text}`, useColor) : undefined;
     case "reasoning":
       return ev.text
         ? color(ANSI.magenta, `[thinking] ${ev.text.replace(/\s+/g, " ").slice(0, 220)}`, useColor)
@@ -61,6 +65,9 @@ function formatEventLine(ev: ParsedEvent, useColor: boolean, worker: string): st
         ev.exitCode !== undefined ? ` -> exit ${ev.exitCode}` : ` (${ev.status ?? "running"})`;
       return color(ANSI.yellow, `[cmd] ${ev.command}${status}`, useColor);
     }
+    case "mcp_tool_call":
+      return color(ev.status === "failed" ? ANSI.red : ANSI.yellow,
+        `[mcp] ${ev.tool ?? "tool"}${ev.status ? ` (${ev.status})` : ""}${ev.text ? `: ${ev.text}` : ""}`, useColor);
     case "file_change":
       return ev.files?.length
         ? color(ANSI.cyan, `[file] ${ev.files.join(", ")}`, useColor)
@@ -82,11 +89,18 @@ export function formatUsage(stats: ConversationUsageStats): string {
 }
 
 export function formatWatchHud(meta: JobMeta, usage: ConversationUsageStats): string {
-  return `[hud] session=${meta.session_id ?? "-"} turn=${meta.turn_number} permission=${meta.permission_mode} effort=${meta.reasoning_effort ?? "default"} phase=${meta.phase ?? "-"} reconnects=${meta.reconnect_count ?? 0} ${formatUsage(usage)}`;
+  return `[hud] session=${meta.session_id ?? "-"} turn=${meta.turn_number} permission=${meta.permission_mode} effort=${meta.reasoning_effort ?? "default"}${meta.model ? ` model=${meta.model}` : ""} phase=${meta.phase ?? "-"} reconnects=${meta.reconnect_count ?? 0} ${formatUsage(usage)}`;
 }
 
 function isTerminalStatus(status: JobMeta["status"]): boolean {
   return status !== "running";
+}
+
+function isRunningMetaAlive(meta: JobMeta, waitDir: string): boolean {
+  if (readTerminalWaitBrief(waitDir, meta.job_id)) return false;
+  if (!meta.owner_pid && !meta.pid && Date.now() - Date.parse(meta.created_at) < 5000) return true;
+  return isProcessAlive(meta.owner_pid, meta.owner_identity) || isProcessAlive(meta.pid, meta.pid_identity) ||
+    isProcessGroupAlive(meta.pgid ?? meta.pid, meta.pid_identity) || isJobHeartbeatAlive(waitDir, meta.job_id);
 }
 
 export interface WatchOptions {
@@ -105,6 +119,7 @@ export async function runWatch(
 ): Promise<number> {
   const store = new RunStore(config.runsDir, config.maxLogBytes);
   const useColor = Boolean(process.stdout.isTTY);
+  const waitDir = config.waitDir ?? defaultWaitDir();
   let conversationId = options.conversationId?.trim() || undefined;
   const initialRuns = store.queryRuns({ conversationId, limit: Infinity });
   const initial = explicitJobId ? store.getMeta(explicitJobId)
@@ -222,6 +237,15 @@ export async function runWatch(
           }
           drain();
           current.meta = store.getMeta(current.meta.job_id) ?? current.meta;
+          if (current.meta.status === "running" && !isRunningMetaAlive(current.meta, waitDir)) {
+            const brief = readTerminalWaitBrief(waitDir, current.meta.job_id);
+            if (brief) {
+              current.meta = { ...current.meta, status: brief.status, exit_code: brief.exit_code, duration_ms: brief.duration_ms };
+            } else if (current.meta.owner_pid || current.meta.pid) {
+              current.meta = { ...current.meta, status: "failed", phase: undefined };
+              log(color(ANSI.red, "Worker and supervisor are no longer alive; no terminal result was recorded.", useColor));
+            }
+          }
           const terminal = isTerminalStatus(current.meta.status);
           if (terminal || cachedConversation !== conversationId) {
             historicalMetas = store.queryRuns({ conversationId, limit: Infinity })
@@ -333,20 +357,18 @@ export function runGc(
   }
 
   const entries: Array<{ id: string; sortMs: number; seq: number; protected: boolean }> = [];
+  const readRun = (id: string) => {
+    const meta = store.getMeta(id);
+    if (meta?.job_id === id && typeof meta.created_at === "string" && Number.isFinite(Date.parse(meta.created_at)) &&
+        ["running", "completed", "failed", "cancelled", "timed_out"].includes(meta.status)) return meta;
+  };
   for (const dirent of fs.readdirSync(config.runsDir, { withFileTypes: true })) {
     if (!dirent.isDirectory() || dirent.name.startsWith(".")) continue;
     const id = dirent.name;
-    let stat: fs.Stats;
-    try { stat = fs.lstatSync(path.join(config.runsDir, id)); }
-    catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
-      throw err;
-    }
-    const meta = store.getMeta(id);
-    const parsed = meta?.created_at ? Date.parse(meta.created_at) : Number.NaN;
-    const sortMs = Number.isFinite(parsed) ? parsed : stat.mtimeMs;
-    const isProtected = protectedIds.has(id) || meta?.status === "running";
-    entries.push({ id, sortMs, seq: meta?.timeline_sequence ?? 0, protected: isProtected });
+    const meta = readRun(id);
+    if (!meta) continue;
+    const isProtected = protectedIds.has(id) || meta.status === "running";
+    entries.push({ id, sortMs: Date.parse(meta.created_at), seq: meta.timeline_sequence ?? 0, protected: isProtected });
   }
 
   entries.sort((a, b) => b.sortMs - a.sortMs || b.seq - a.seq || b.id.localeCompare(a.id));
@@ -372,17 +394,24 @@ export function runGc(
   }
 
   let freedBytes = 0;
+  let removed = 0;
   for (const id of targets) {
     const dir = path.join(config.runsDir, id);
-    freedBytes += dirSizeBytes(dir);
-    if (!options.dryRun) {
-      fs.rmSync(dir, { recursive: true, force: true });
+    const bytes = dirSizeBytes(dir);
+    const meta = readRun(id);
+    if (!meta) continue;
+    if (protectedIds.has(id) || meta.status === "running") {
+      protectedCount++;
+      continue;
     }
+    if (!options.dryRun) fs.rmSync(dir, { recursive: true, force: true });
+    freedBytes += bytes;
+    removed++;
   }
 
   const prefix = options.dryRun ? "[dry-run] Would remove" : "Removed";
   console.log(
-    `${prefix} ${targets.length} old run(s), freed ${formatBytes(freedBytes)} (kept ${kept}, protected ${protectedCount}).`,
+    `${prefix} ${removed} old run(s), freed ${formatBytes(freedBytes)} (kept ${kept}, protected ${protectedCount}).`,
   );
   return 0;
 }
@@ -401,10 +430,11 @@ export function runTakeover(config: AppConfig, explicitJobId?: string, conversat
   const target = explicitJobId ? meta : binding ?? meta;
   if (!target?.session_id) { console.error("No paired worker session found for takeover"); return 1; }
   const targetRoot = ("workspace_root" in target ? target.workspace_root : undefined) ?? resolveGitRootSync(target.cwd);
+  const waitDir = config.waitDir ?? defaultWaitDir();
   const running = store.listRuns(Infinity).find((job) => job.status === "running" &&
     (job.job_id === meta?.job_id || job.cwd === target.cwd ||
       (targetRoot && (job.workspace_root ?? resolveGitRootSync(job.cwd)) === targetRoot) ||
-      (job.worker === target.worker && job.session_id === target.session_id)));
+      (job.worker === target.worker && job.session_id === target.session_id)) && isRunningMetaAlive(job, waitDir));
   if (running) {
     console.error(`Job ${running.job_id} is still running. Wait with worker_wait or cancel with worker_cancel before takeover; no second worker was started.`);
     return 1;

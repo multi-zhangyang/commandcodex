@@ -12,15 +12,22 @@ export interface JsonlSnapshot {
   recentActivity: string[];
   rawTailLines: string[];
   errors: string[];
+  warnings: string[];
   reasoningBlocks: string[];
   isolatedBwrapDetected: boolean;
   turnFailed: boolean;
+  turnCompleted: boolean;
 }
 
 const MAX_COMMANDS = 30;
 const MAX_ACTIVITY = 25;
 const MAX_RAW_TAIL = 40;
 const MAX_ERRORS = 20;
+const MODEL_MISMATCH_WARNING = "model_mismatch_on_resume";
+
+function isModelMismatchAdvisory(text: string): boolean {
+  return /^This session was recorded with model .+ but is resuming with /i.test(text);
+}
 
 export function isReconnectMessage(text: string): boolean {
   return /reconnecting|waiting for network|connection failed|error sending request/i.test(text);
@@ -513,15 +520,18 @@ export class JsonlStreamParser {
   private sessionId?: string;
   private usage?: TokenUsage;
   private lastAgentMessage?: string;
+  private fallbackAgentMessage?: string;
   private readonly commandsRun: string[] = [];
   private readonly filesTouched = new Set<string>();
   private readonly recentActivity: string[] = [];
   private readonly rawTailLines: string[] = [];
   private readonly errors: string[] = [];
+  private readonly warnings = new Set<string>();
   private readonly reasoning: { id?: string; text: string }[] = [];
   private readonly pendingCommands = new Map<string, string | string[]>();
   private isolatedBwrapDetected = false;
   private turnFailed = false;
+  private turnCompleted = false;
   private reconnectCount = 0;
   private lastReconnectError?: string;
 
@@ -612,6 +622,7 @@ export class JsonlStreamParser {
     }
 
     if (type === "turn.completed") {
+      this.turnCompleted = true;
       pushBounded(this.recentActivity, "turn completed", MAX_ACTIVITY);
       return { kind: "turn_completed", timestamp, usage, raw: obj };
     }
@@ -633,6 +644,12 @@ export class JsonlStreamParser {
       return { kind: type === "turn.failed" ? "turn_failed" : "error", timestamp, text: errMsg, raw: obj };
     }
 
+    if (type === "warning") {
+      const warnMsg = asString(obj.message) ?? asString(obj.text) ?? "worker warning";
+      pushBounded(this.recentActivity, `warning: ${warnMsg}`, MAX_ACTIVITY);
+      return { kind: "warning", timestamp, text: warnMsg, raw: obj };
+    }
+
     if (type.startsWith("item.") || asRecord(obj.item)) {
       return this.parseItemEvent(type, obj, timestamp);
     }
@@ -643,7 +660,7 @@ export class JsonlStreamParser {
       asString(obj.message) ??
       extractTextFromContent(obj.content);
     if (fallbackText) {
-      this.lastAgentMessage = fallbackText;
+      this.fallbackAgentMessage = fallbackText;
       pushBounded(this.recentActivity, fallbackText.slice(0, 160), MAX_ACTIVITY);
     }
 
@@ -680,6 +697,20 @@ export class JsonlStreamParser {
         pushBounded(this.recentActivity, `message: ${text.slice(0, 140)}`, MAX_ACTIVITY);
       }
       return { kind: "agent_message", timestamp, text, status, raw: obj };
+    }
+
+    if (itemType === "mcp_tool_call") {
+      const server = asString(item.server);
+      const toolName = asString(item.tool) ?? asString(item.name);
+      const tool = server && toolName ? `${server}/${toolName}` : toolName ?? server ?? "mcp_tool";
+      const errText = asString(asRecord(item.error)?.message) ?? asString(item.error);
+      const failed = Boolean(errText) || status === "failed" || status === "error";
+      const completed = eventType === "item.completed" || failed || status === "completed";
+      const activity = failed ? `mcp failed: ${tool}: ${errText ?? "failed"}`
+        : completed ? `mcp: ${tool} (ok)` : `mcp: ${tool}`;
+      pushBounded(this.recentActivity, activity, MAX_ACTIVITY);
+      return { kind: "mcp_tool_call", timestamp, itemId: asString(item.id), tool, text: errText,
+        status: failed ? "failed" : completed ? "completed" : status, raw: obj };
     }
 
     if (itemType === "reasoning") {
@@ -785,7 +816,18 @@ export class JsonlStreamParser {
 
     if (itemType === "error") {
       const errMsg = asString(item.message) ?? asString(item.text) ?? "item error";
-      pushBounded(this.errors, errMsg, MAX_ERRORS);
+      if (isModelMismatchAdvisory(errMsg)) {
+        this.warnings.add(MODEL_MISMATCH_WARNING);
+        pushBounded(this.recentActivity, `warning: ${errMsg}`, MAX_ACTIVITY);
+        return { kind: "warning", timestamp, text: errMsg, status, raw: obj };
+      }
+      if (isReconnectMessage(errMsg)) {
+        this.reconnectCount++;
+        this.lastReconnectError = errMsg;
+      } else {
+        pushBounded(this.errors, errMsg, MAX_ERRORS);
+      }
+      pushBounded(this.recentActivity, `error: ${errMsg}`, MAX_ACTIVITY);
       return { kind: "error", timestamp, text: errMsg, status, raw: obj };
     }
 
@@ -806,15 +848,17 @@ export class JsonlStreamParser {
       lastReconnectError: this.lastReconnectError,
       sessionId: this.sessionId,
       usage: this.usage,
-      lastAgentMessage: this.lastAgentMessage,
+      lastAgentMessage: this.lastAgentMessage ?? this.fallbackAgentMessage,
       commandsRun: [...this.commandsRun],
       filesTouched: [...this.filesTouched],
       recentActivity: [...this.recentActivity],
       rawTailLines: [...this.rawTailLines],
       errors: [...this.errors],
+      warnings: [...this.warnings],
       reasoningBlocks: this.reasoning.map((entry) => entry.text),
       isolatedBwrapDetected: this.isolatedBwrapDetected,
       turnFailed: this.turnFailed,
+      turnCompleted: this.turnCompleted,
     };
   }
 }
