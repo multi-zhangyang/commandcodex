@@ -1,9 +1,10 @@
 import type { JobMeta } from "../types.js";
+import { safeSliceHead } from "../store/run-store.js";
 
 function clipActivity(text: string | undefined, maxChars = 120): string | undefined {
   if (!text) return undefined;
   const compact = text.replace(/\s+/g, " ").trim();
-  return compact.length <= maxChars ? compact : `${compact.slice(0, maxChars - 3)}...`;
+  return compact.length <= maxChars ? compact : `${safeSliceHead(compact, maxChars - 3)}...`;
 }
 
 export function activityFields(meta: JobMeta, now = Date.now()) {

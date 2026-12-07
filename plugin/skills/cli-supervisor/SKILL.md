@@ -37,7 +37,7 @@ Codex 的真实画像：**后端逻辑与多文件写代码极强，但骨子里
 
 1. **波次粒度与 AGY 自做阈值**：
    - **甜点波次**：单轮聚焦 1–2 个强耦合子目标、控制在 **4–8 个文件**（墙钟耗时通常在 **5–15 分钟**）；避免把 3–4 个松耦合算法修复或跨栈大杂烩硬塞进同一轮（高思考配置下极易拉长到 35–40 分钟）。
-   - **自做阈值**：**≤50 行、1–2 个文件**的精准小修或真机联调微调，直接由 AGY 本地修改并验证，不付 Codex 数分钟的推理前摇；把 Codex 留给多文件重改造、复杂重构和大批量测试补齐。
+   - **自做阈值**：**≤50 行、1–2 个文件**的精准小修（包括单轮交付后偶尔漏掉的 import、几行 CSS、UI 像素微调或真机联调微调），直接由 AGY 本地修改并验证，不付 Codex 数分钟的推理前摇；下一轮 `worker_send` 会通过 `Workspace sync note` 自动把本地未提交/已提交改动文件精确同步给 Codex，不会覆写 AGY 的修改。把 Codex 留给多文件重改造、复杂重构和大批量测试补齐。
 2. 使用 `worker_send`，传当前 `conversation_id`、`cwd`、事无巨细的修改规格和 `allowed_paths`（相对 `cwd`，Git 仓库内子目录共享互斥）。
 3. **首轮上下文与环境避坑清单**：首轮传 `context_packet`（`goal` / `decisions` / `constraints` / `files` / `verify_commands`），**务必把本仓库已知的本地工具链避坑项一次性写进 `context_packet.constraints`**（如直接调用的本地二进制 `./node_modules/.bin/*` / venv python、离线会卡死的包管理器、可写临时目录变量 `ROS_LOG_DIR=/tmp/...` / `TMPDIR` 等），避免 Codex 首轮花 3–5 分钟现摸环境或被迫套 `bwrap`。后续继续同一个绑定，只有明确需要全新上下文才传 `new_session`。
 4. **每轮硬验收契约**（首轮和续聊均生效）：按需在 `worker_send` 顶层传 `acceptance_criteria`（逐条硬验收条件）、`verify_commands`（必跑并贴实跑输出的命令；直接写命令本身即可，无需再外包 `bash -lc`）和 `on_failure`（`"diagnose_and_fix"` 逼它在 `allowed_paths` 内深挖根因并闭环修复最多 3 次 / `"report"` 立即深挖源码给可证伪根因与量化证据）。对高推理但官僚/惰性严重的模型，每轮带上硬契约还能就近刷新“禁半途停工、禁打太极”约束。涉及核心算法、阈值拟合或评分/物理逻辑时，要求 Codex 结束前附 3–5 行 `Self-Audit`（边界退化、异常分支、真实样本回归）。
@@ -46,7 +46,7 @@ Codex 的真实画像：**后端逻辑与多文件写代码极强，但骨子里
    - **动态主题切换**：在已渲染页面实时切换浅/深色后，检查激活态按钮/Toggle 背景与文字对比度（警惕动画库缓存浅色 inline `backgroundColor`）；
    - **多断点几何边界**：在桌面（1440×900）、平板（1024×768）、手机（390×844）检查无横向溢出（`document.documentElement.scrollWidth <= window.innerWidth`）、工具栏子项无裁切（`child.getBoundingClientRect().right <= container.getBoundingClientRect().right`），且移动端画中画/浮层默认折叠。最终仍由 AGY 跑 Playwright 截屏目视终验。
 6. **配置全量继承与只读讨论例外**：编码回合默认**省略 `permission_mode`、`model`、`reasoning_effort`**，完整沿用用户本机 `~/.codex/config.toml` 配置（如 full access、默认模型与思考强度），不要自作主张传 `workspace-write` 降权限或降 `reasoning_effort`。**纯代码调研或架构讨论回合**，推荐在 `worker_send` 显式传 `permission_mode: "read-only"` 获得 OS 级只读保护并保留会话缓存；下一轮进入编码时恢复省略 `permission_mode`，插件会自动切回 `inherit` 并向 Codex 发送沙箱恢复提示。若显式使用 `workspace-write`，`network_access:true` 同时放行一般网络与回环。
-7. 要求原生 `apply_patch` 编辑源码；批量生成/格式化之外不用 Python/Perl 字符串替换。优先直接探测本地二进制（`./node_modules/.bin/*`、本地 venv python），禁止把 `node_modules` 或大目录拷贝到 `/tmp`。
+7. 要求原生 `apply_patch` 编辑源码；批量生成/格式化之外不用 Python/Perl 字符串替换。优先直接探测本地二进制（`./node_modules/.bin/*`、本地 venv python），禁止把 `node_modules` 或大目录拷贝到 `/tmp`。涉及大文件下载、拉起常驻服务或重试循环的命令，必须带显式 `timeout` 上限并在退出前清理后台进程（或把大下载留在 AGY 侧完成），避免单条命令吃光整轮墙钟。
 8. 中大型任务传 `async:true`（优先于 `wait_seconds`）或 `wait_seconds:0`；小改动可等 45–55s。`timeout_seconds` 默认 3600（0 关闭墙钟限制）；`idle_timeout_seconds` 默认 0，可显式设 600 自动终止静默任务，长构建/推理通常保持关闭。
 
 ## 完成唤醒与重启接续
@@ -56,15 +56,15 @@ Codex 的真实画像：**后端逻辑与多文件写代码极强，但骨子里
 等待同一后台任务直接完成唤醒（终态 `exit 0`，或 runner 心跳失活 60s 内 `exit 2` 立即唤醒），不重复发 send、不盲设定时器；如需超时或静默上限控制，直接在 `worker_send` 传 `timeout_seconds` / `idle_timeout_seconds`。
 busy 错误中的 `job_id` / `await_command` 可直接接续。脚本依赖 node 与共享 `/tmp`，不依赖宿主 home 目录可读。
 作业默认以独立 per-job runner 进程运行（`COMMANDCODEX_DETACH_JOBS=true`），宿主/MCP 短暂重启不会杀掉运行中的 worker；重启恢复时 `SessionStart` 会在等待脚本与作业记录齐全时直接带出运行中作业的 `await_command`（缺失时回退提示 `worker_wait(job_id=...)`；已完成作业带出 `last-message.md` 路径），也可调 `worker_status` / `worker_wait` 接管。若遇宿主机强杀导致 runner 自身失活，恢复记录会从日志保留最近命令（`commands_run`）、事件摘要（`recent_activity`）与尾部错误（`stderr_tail`），且 `turn_number` 严格单调递增不重复。
-`wait.mjs` 默认无限等待终态；每 60s 一条去重进度，未变时仅短 `[hb]` 并附带 `idle Xs` 活性秒数（绝不泄露任何 reasoning 内容），静默满 600s 提示 `possible stall`，重连/收尾立即显示。stdout 仅有终态 compact JSON；手工 `--timeout` 只限制等待，不取消作业。
+`wait.mjs` 默认无限等待终态；每 60s 一条去重进度，未变时仅短 `[hb]` 并附带 `idle Xs` 活性秒数（绝不泄露任何 `reasoning` 内容），进入或推进 `verify_commands` 时即时输出 `phase=verifying` 里程碑与 `files=N` 改动文件数，单命令长跑 ≥10m 标注 `same cmd Xm`、无编辑连续重复标注 `repeated xN`、临近墙钟超时标注 `timeout in Xm`（静默满 600s 提示 `possible stall`），重连/收尾立即显示。stdout 仅有终态 compact JSON（超 4 KB 自动切单行紧凑 JSON 防宿主截断）；手工 `--timeout` 只限制等待，不取消作业。
 MCP progress 只在当前请求期间有效。
 
 ## 结果与复核
 
-- 默认使用精简工具返回体（`detail:"compact"`，仅省略全仓无关脏文件列表、已完成作业命令明细与 `head_commit` 等冗余字段，**不压缩对话上下文**）；需要全量工具返回时传 `detail:"full"`。启动回包、终态 compact JSON 与 `history` 均透出生效 `model`；跨模型续聊的非致命提醒归入 `warnings: ["model_mismatch_on_resume"]`，不污染 `errors` / `last_error`。`last_message` 默认上限 4800 字符并按段落/换行/Markdown 链接边界切分；被截断时优先调 `worker_inspect(job_id, section="last_message", max_chars=50000)` 读取全文（同时附带 `last_message_file` 路径）。`turn_diff`、`reasoning`、`failed_commands` 用于定点查看；`summary` 是完整持久化摘要，`diff` 是实时工作区。
+- 默认使用精简工具返回体（`detail:"compact"`，仅省略全仓无关脏文件列表、已完成作业命令明细与 `head_commit` 等冗余字段，**不压缩对话上下文**）；需要全量工具返回时传 `detail:"full"`。启动回包、终态 compact JSON 与 `history` 均透出生效 `model`；跨模型续聊的非致命提醒归入 `warnings: ["model_mismatch_on_resume"]`，不污染 `errors` / `last_error`。`last_message` 默认上限 6000 字符并按 Markdown 代码块/表格/段落边界安全切分；被截断时调 `worker_inspect(job_id, section="last_message", offset=..., max_chars=200000)` 分页续读（返回含 `total_chars` / `next_offset`，同时附带 `last_message_file` 路径）。`turn_diff`、`reasoning`、`failed_commands` 用于定点查看（`worker_inspect` 同样受 `conversation_id` 会话隔离保护）；`summary` 是完整持久化摘要，`diff` 是实时工作区。
 - `worker_session(get/history).recent_trend` 只用于观察成本、缓存与耗时；不自动重置会话。
 - `git_evidence.removed_untracked_files` 表示删除原有未跟踪文件，不触发越界；`edited_ignored_files` 仅根据手工编辑事件补报忽略文件并参与 `allowed_paths` 校验（正常构建生成的 `.gitignore` 产物不触发越界），其内容不进入 patch。若返回体含 `warnings: ["isolated_bwrap_run_detected"]`，说明本轮有命令在 `bwrap` 隔离覆盖层内执行，终验前务必核对或在真实工作区重跑构建。
-- `turn_usage` 为已知本轮增量，`session_usage` 为会话累计；`usage` 保留原始兼容值。超时后或手工绑定缺少紧邻基线时省略 `turn_usage`；不拿最近一次成功轮次做差。`recent_trend` 仅采样已知单轮，会话总量不重复累加累计值。
+- `turn_usage` 为已知本轮增量，`session_usage` 为会话累计；`usage` 保留原始兼容值。超时后、手动 `bind` 或基线异常时诚实省略 `turn_usage`，同时透出 `turn_usage_unavailable_reason` 与跨轮参考 `usage_delta_since_last_recorded`（及 `usage_delta_since_job_id`），绝不拿跨轮差值冒充单轮。`recent_trend` 仅采样已知单轮，会话总量不重复累加累计值。
 - `worker_review` 可传 `base_ref` 做只读分支复核、`images` 做截图核对、`fresh_session:true` 做冷会话盲审；`adversarial` 模式会主动排查未验证宣称、退化参数、互相遮蔽阈值、概率单纯形/归一化违规与指标假阳性。AGY 判断 findings，继续通过 `worker_send` 修正。
 - 同一问题连续失败 3 次时，停止继续空耗轮次，向用户总结具体阻塞并给出 `takeover_command`。
 - 验收必须覆盖实际浏览器布局（Playwright + 目视）、本地 venv/二进制依赖，以及真实回环 HTTP/E2E；不能拿纯单测/类型检查冒充。

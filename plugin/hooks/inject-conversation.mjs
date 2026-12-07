@@ -8,6 +8,7 @@ const TARGET_TOOLS = new Set([
   "worker_wait",
   "worker_status",
   "worker_cancel",
+  "worker_inspect",
 ]);
 
 function allow(overwrite) {

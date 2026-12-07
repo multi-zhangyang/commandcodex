@@ -57,7 +57,7 @@ const permissionModeSchema = opt(z.enum(["inherit", "read-only", "workspace-writ
 export function createMcpServer(jobManager: JobManager): McpServer {
   const server = new McpServer({
     name: "commandcodex",
-    version: "1.2.5",
+    version: "2.0.0",
   });
 
   server.tool(
@@ -316,18 +316,23 @@ export function createMcpServer(jobManager: JobManager): McpServer {
     "Inspect persisted raw artifacts or full git diff for a job without polluting normal briefs.",
     {
       job_id: z.string().min(1).describe("Target job_id."),
+      conversation_id: opt(z.string()).describe("Current Antigravity conversation ID (auto-injected by hook)."),
       section: z
         .enum(["summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff", "failed_commands"])
         .describe("Which artifact or diff to read."),
       tail_lines: opt(z.number().int().min(1).max(1000))
         .describe("Optional trailing lines to read (useful for events/stderr)."),
-      max_chars: opt(z.number().int().min(500).max(50000))
-        .describe("Maximum characters to return (default 12000; 20000 for diff)."),
+      offset: opt(z.number().int().min(0))
+        .describe("Character offset for paginated reading of large artifacts (default 0)."),
+      max_chars: opt(z.number().int().min(500).max(200000))
+        .describe("Maximum characters to return (default 20000)."),
     },
     async (args) => {
       try {
         const data = await jobManager.inspect(args.job_id, args.section, {
           tailLines: args.tail_lines,
+          offset: args.offset,
+          conversationId: args.conversation_id,
           maxChars: args.max_chars,
         });
         return okResult(data);

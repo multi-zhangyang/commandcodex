@@ -13,6 +13,7 @@ const pluginSrc = path.join(repoRoot, "plugin");
 function parseFlags(argv) {
   const flags = {
     permissionMode: process.env.COMMANDCODEX_PERMISSION_MODE || "inherit",
+    explicitPermissionMode: false,
     mcpOnly: false,
     skipValidate: false,
     help: false,
@@ -24,6 +25,7 @@ function parseFlags(argv) {
     else if (arg === "--skip-validate") flags.skipValidate = true;
     else if (arg === "--permission-mode" && argv[i + 1]) {
       flags.permissionMode = argv[++i];
+      flags.explicitPermissionMode = true;
     } else throw new Error(`Unknown or incomplete option: ${arg}. Use --help.`);
   }
   if (!flags.help && !["inherit", "read-only", "workspace-write", "bypass"].includes(flags.permissionMode)) {
@@ -39,16 +41,22 @@ function run(cmd, args, opts = {}) {
   });
 }
 
+function assertInstallableCliSymlink() {
+  const linkPath = path.join(os.homedir(), ".local", "bin", "commandcodex");
+  const stat = fs.lstatSync(linkPath, { throwIfNoEntry: false });
+  if (stat && !stat.isSymbolicLink()) {
+    throw new Error(`Refusing to overwrite an existing non-symlink at ${linkPath}`);
+  }
+  return { linkPath, stat };
+}
+
 function installCliSymlink() {
   if (!fs.existsSync(distEntry)) {
     throw new Error(`Build output missing at ${distEntry}. Run "npm run build" first.`);
   }
   fs.chmodSync(distEntry, 0o755);
-  const localBin = path.join(os.homedir(), ".local", "bin");
-  fs.mkdirSync(localBin, { recursive: true });
-  const linkPath = path.join(localBin, "commandcodex");
-  const stat = fs.lstatSync(linkPath, { throwIfNoEntry: false });
-  if (stat && !stat.isSymbolicLink()) throw new Error(`Refusing to overwrite an existing non-symlink at ${linkPath}`);
+  const { linkPath, stat } = assertInstallableCliSymlink();
+  fs.mkdirSync(path.dirname(linkPath), { recursive: true });
   if (stat) fs.unlinkSync(linkPath);
   fs.symlinkSync(distEntry, linkPath);
   console.log(`[install] Symlinked CLI: ${linkPath} -> ${distEntry}`);
@@ -63,13 +71,13 @@ function shellQuote(value) {
   return /^[a-zA-Z0-9_@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function installEnv(permissionMode) {
+function installEnv(permissionMode, explicitPermissionMode = false) {
   const envBlock = {};
   const pathKeys = new Set([
     "COMMANDCODEX_HOME", "COMMANDCODEX_RUNS_DIR", "COMMANDCODEX_BINDINGS_FILE",
     "COMMANDCODEX_WAIT_DIR", "COMMANDCODEX_WORKERS_FILE",
   ]);
-  if (permissionMode && permissionMode !== "inherit") {
+  if (permissionMode && (permissionMode !== "inherit" || explicitPermissionMode)) {
     envBlock.COMMANDCODEX_PERMISSION_MODE = permissionMode;
   }
   for (const name of [
@@ -102,7 +110,7 @@ function installEnv(permissionMode) {
   return envBlock;
 }
 
-function buildStagedPlugin(permissionMode) {
+function buildStagedPlugin(permissionMode, explicitPermissionMode = false) {
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), "commandcodex-plugin-"));
   const stagedPlugin = path.join(stagingRoot, "commandcodex");
   fs.cpSync(pluginSrc, stagedPlugin, { recursive: true });
@@ -111,7 +119,7 @@ function buildStagedPlugin(permissionMode) {
     key === "command" && typeof value === "string" && value.startsWith("node ")
       ? shellQuote(process.execPath) + value.slice(4) : value);
   fs.writeFileSync(hooksFile, JSON.stringify(hooks, null, 2) + "\n");
-  const envBlock = installEnv(permissionMode);
+  const envBlock = installEnv(permissionMode, explicitPermissionMode);
 
   const serverConfig = {
     command: process.execPath,
@@ -140,10 +148,11 @@ function main() {
     throw new Error("Cannot install from an ephemeral npx cache. Run npm i -g commandcodex, or clone to a stable directory before running commandcodex install.");
   }
   if (!fs.existsSync(distEntry)) throw new Error(`Build output missing at ${distEntry}. Run "npm run build" first.`);
+  assertInstallableCliSymlink();
 
   if (flags.mcpOnly) {
     const args = ["mcp", "add"];
-    for (const [name, value] of Object.entries(installEnv(flags.permissionMode))) args.push("--env", `${name}=${value}`);
+    for (const [name, value] of Object.entries(installEnv(flags.permissionMode, flags.explicitPermissionMode))) args.push("--env", `${name}=${value}`);
     args.push("commandcodex", process.execPath, distEntry, "mcp");
     run("agy", args);
     installCliSymlink();
@@ -151,7 +160,7 @@ function main() {
     return;
   }
 
-  const { stagingRoot, stagedPlugin } = buildStagedPlugin(flags.permissionMode);
+  const { stagingRoot, stagedPlugin } = buildStagedPlugin(flags.permissionMode, flags.explicitPermissionMode);
   try {
     if (!flags.skipValidate) {
       console.log("[install] Validating staged plugin with `agy plugin validate --strict`...");

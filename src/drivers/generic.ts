@@ -26,13 +26,17 @@ export interface GenericWorkerConfig {
 }
 
 const execFileAsync = promisify(execFile);
+export const GENERIC_MAX_LINE_BYTES = 4 * 1024 * 1024;
 
 /** Executable adapter with configured arguments and a prompt delivered on stdin. */
 export class GenericExecDriver implements WorkerDriver {
   readonly name: string;
   readonly capabilities: DriverCapabilities;
 
-  constructor(private readonly cfg: GenericWorkerConfig) {
+  constructor(
+    private readonly cfg: GenericWorkerConfig,
+    private readonly maxLineBytes = GENERIC_MAX_LINE_BYTES,
+  ) {
     this.name = cfg.name;
     this.capabilities = {
       resume: Boolean(cfg.resumeArgs?.length),
@@ -66,6 +70,10 @@ export class GenericExecDriver implements WorkerDriver {
       ));
     }
     args.push(...req.extraArgs);
+    const stdout = createBoundedLineReader((line, truncated) => {
+      if (truncated) callbacks.onLineTruncated?.();
+      callbacks.onStdoutLine(line, truncated);
+    }, this.maxLineBytes);
 
     const child = spawn(resolved, args, {
       cwd: req.cwd,
@@ -76,11 +84,8 @@ export class GenericExecDriver implements WorkerDriver {
     });
     callbacks.onSpawned?.(child.pid);
 
-    const stdout = createBoundedLineReader((line, truncated) => {
-      if (truncated) callbacks.onLineTruncated?.();
-      callbacks.onStdoutLine(line);
-    });
     let exited = false;
+    let pipeDrainTimedOut = false;
     let killTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
     const finish = (exitCode: number | null, signal: string | null, error?: string) => {
@@ -92,7 +97,7 @@ export class GenericExecDriver implements WorkerDriver {
         killTimer = undefined;
       }
       stdout.flush();
-      callbacks.onExit({ exitCode, signal, error });
+      callbacks.onExit({ exitCode, signal, error, ...(pipeDrainTimedOut && { pipeDrainTimedOut }) });
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -107,6 +112,7 @@ export class GenericExecDriver implements WorkerDriver {
     child.on("exit", (code, signal) => {
       if (exited) return;
       drainTimer = setTimeout(() => {
+        pipeDrainTimedOut = true;
         child.stdout.destroy();
         child.stderr.destroy();
         finish(code, signal);

@@ -23,6 +23,7 @@ const bindingSchema = z.object({
   last_permission_mode: z.enum(["inherit", "read-only", "workspace-write", "bypass"]).optional(),
   last_network_access: z.boolean().optional(),
   last_git_fingerprint: z.string().optional(),
+  last_git_head: z.string().optional(),
   last_git_files: z.array(z.string()).optional(),
   created_at: z.string().datetime(),
   updated_at: z.string().datetime(),
@@ -35,8 +36,13 @@ function writeFileAtomic(filePath: string, content: string): void {
     dir,
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
   );
-  fs.writeFileSync(tmpPath, content, "utf8");
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
 }
 
 /**
@@ -45,14 +51,14 @@ function writeFileAtomic(filePath: string, content: string): void {
 export class BindingStore {
   constructor(readonly filePath: string) {}
 
-  private loadMap(preserveCorruption = false): Record<string, SessionBinding> {
+  private loadMap(mode: "tolerant" | "mutation" | "strict" = "tolerant"): Record<string, SessionBinding> {
     const map: Record<string, SessionBinding> = Object.create(null);
     let raw: string;
     try {
       raw = fs.readFileSync(this.filePath, "utf8");
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return map;
-      if (preserveCorruption) throw err;
+      if (mode !== "tolerant") throw err;
       console.error(`[commandcodex] Failed to read bindings file (${this.filePath}):`, err);
       return map;
     }
@@ -67,11 +73,12 @@ export class BindingStore {
       }
       if (invalid) throw new Error(`Skipped ${invalid} invalid binding row(s)`);
     } catch (err) {
+      if (mode === "strict") throw err;
       console.error(
         `[commandcodex] Failed to read bindings file (${this.filePath}):`,
         err instanceof Error ? err.message : String(err),
       );
-      if (preserveCorruption) {
+      if (mode === "mutation") {
         const backup = `${this.filePath}.corrupt-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
         fs.copyFileSync(this.filePath, backup, fs.constants.COPYFILE_EXCL);
       }
@@ -91,7 +98,7 @@ export class BindingStore {
   set(binding: SessionBinding): void {
     const validated = bindingSchema.parse(binding);
     withFileLock(`${this.filePath}.lock`, () => {
-      const map = this.loadMap(true);
+      const map = this.loadMap("mutation");
       for (const existing of Object.values(map)) {
         if (existing.conversation_id !== validated.conversation_id &&
             existing.worker === validated.worker && existing.session_id === validated.session_id) {
@@ -106,7 +113,7 @@ export class BindingStore {
   /** Merge pointers atomically without replacing a pairing established by another process. */
   update(conversationId: string, update: (binding: SessionBinding) => SessionBinding): void {
     withFileLock(`${this.filePath}.lock`, () => {
-      const map = this.loadMap(true);
+      const map = this.loadMap("mutation");
       if (!map[conversationId]) return;
       const binding = bindingSchema.parse(update(map[conversationId]));
       if (binding.conversation_id !== conversationId || binding.worker !== map[conversationId].worker ||
@@ -120,7 +127,7 @@ export class BindingStore {
 
   delete(conversationId: string): boolean {
     return withFileLock(`${this.filePath}.lock`, () => {
-      const map = this.loadMap(true);
+      const map = this.loadMap("mutation");
       if (!Object.hasOwn(map, conversationId)) return false;
       delete map[conversationId];
       this.saveMap(map);
@@ -129,8 +136,15 @@ export class BindingStore {
   }
 
   list(): SessionBinding[] {
-    const map = this.loadMap();
-    return Object.values(map).sort((a, b) =>
+    return this.listBindings("tolerant");
+  }
+
+  listStrict(): SessionBinding[] {
+    return this.listBindings("strict");
+  }
+
+  private listBindings(mode: "tolerant" | "strict"): SessionBinding[] {
+    return Object.values(this.loadMap(mode)).sort((a, b) =>
       b.updated_at.localeCompare(a.updated_at),
     );
   }

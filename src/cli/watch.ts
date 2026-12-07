@@ -55,10 +55,12 @@ function formatEventLine(ev: ParsedEvent, useColor: boolean, worker: string): st
       return color(ANSI.red, `[error] ${ev.text ?? "unknown error"}`, useColor);
     case "warning":
       return ev.text ? color(ANSI.yellow, `[warning] ${ev.text}`, useColor) : undefined;
-    case "reasoning":
+    case "reasoning": {
+      const preview = ev.text?.replace(/\s+/g, " ").slice(0, 220).replace(/[\uD800-\uDBFF]$/, "");
       return ev.text
-        ? color(ANSI.magenta, `[thinking] ${ev.text.replace(/\s+/g, " ").slice(0, 220)}`, useColor)
+        ? color(ANSI.magenta, `[thinking] ${preview}`, useColor)
         : undefined;
+    }
     case "command": {
       if (!ev.command) return undefined;
       const status =
@@ -217,10 +219,11 @@ export async function runWatch(
             const key = entries.join("\0");
             if (!nextInitial && key === lastRunEntries) return;
             lastRunEntries = key;
-            const runs = store.queryRuns({ conversationId, limit: Infinity });
-            // A newly created directory can precede its meta.json by one tick.
-            if (entries.some((id) => !fs.existsSync(store.artifactPath(id, "meta.json")))) lastRunEntries = undefined;
-            const next = nextInitial ?? runs.toReversed().find((meta) => !seen.has(meta.job_id));
+            const runs = store.queryRuns({ limit: Infinity });
+            const loadedIds = new Set(runs.map((meta) => meta.job_id));
+            if (entries.some((id) => !loadedIds.has(id))) lastRunEntries = undefined;
+            const next = nextInitial ?? runs.toReversed().find((meta) =>
+              (conversationId === undefined || meta.conversation_id === conversationId) && !seen.has(meta.job_id));
             nextInitial = undefined;
             if (!next || seen.has(next.job_id)) {
               if (!waiting) {
@@ -268,12 +271,17 @@ export async function runWatch(
             if (options.once || !conversationId) { stop(); return; }
             continue;
           }
-          const activity = activityFields(current.meta);
+          const now = Date.now();
+          const activity = activityFields(current.meta, now);
           const idle = Math.floor(activity.idle_seconds ?? 0);
-          const key = `${activity.phase}:${activity.reconnect_count}:${activity.current_activity}:${useColor ? Math.floor(Date.now() / 1000) : Math.floor(idle / 30)}`;
+          const timeout = current.meta.timeout_seconds ?? 0;
+          const remaining = Math.ceil(timeout - Math.max(0, (now - Date.parse(current.meta.created_at)) / 1000));
+          const timeoutSoon = remaining > 0 && remaining <= Math.min(600, Math.floor(timeout * 0.2));
+          const key = `${activity.phase}:${activity.reconnect_count}:${activity.current_activity}:${timeoutSoon}:${useColor ? Math.floor(now / 1000) : Math.floor(idle / 30)}`;
           if (key !== current.activity || (useColor && !statusVisible)) {
             current.activity = key;
-            const line = `[activity] phase=${activity.phase ?? "-"} reconnects=${activity.reconnect_count ?? 0}; ${activity.current_activity ?? "working"}; idle ${idle}s${idle >= 30 ? " (quiet command or possible stall)" : ""}`;
+            const timeoutLabel = timeoutSoon ? `; timeout in ${remaining < 120 ? `${remaining}s` : `${Math.ceil(remaining / 60)}m`}` : "";
+            const line = `[activity] phase=${activity.phase ?? "-"} reconnects=${activity.reconnect_count ?? 0}; ${activity.current_activity ?? "working"}; idle ${idle}s${idle >= 600 ? " (quiet command or possible stall)" : ""}${timeoutLabel}`;
             if (useColor) { process.stdout.write(`\r\x1b[2K${line}`); statusVisible = true; }
             else log(line);
           }
@@ -347,13 +355,17 @@ export function runGc(
   }
 
   const store = new RunStore(config.runsDir, config.maxLogBytes);
-  const bindings = new BindingStore(config.bindingsFile).list();
   const protectedIds = new Set<string>();
-  for (const b of bindings) {
-    if (b.last_job_id) protectedIds.add(b.last_job_id);
-    if (b.latest_job_id) protectedIds.add(b.latest_job_id);
-    if (b.last_session_turn_job_id) protectedIds.add(b.last_session_turn_job_id);
-    if (b.last_session_usage_job_id) protectedIds.add(b.last_session_usage_job_id);
+  try {
+    for (const b of new BindingStore(config.bindingsFile).listStrict()) {
+      if (b.last_job_id) protectedIds.add(b.last_job_id);
+      if (b.latest_job_id) protectedIds.add(b.latest_job_id);
+      if (b.last_session_turn_job_id) protectedIds.add(b.last_session_turn_job_id);
+      if (b.last_session_usage_job_id) protectedIds.add(b.last_session_usage_job_id);
+    }
+  } catch (err) {
+    console.error(`[commandcodex] GC refused to delete runs because bindings could not be read (${config.bindingsFile}):`, err instanceof Error ? err.message : String(err));
+    return 1;
   }
 
   const entries: Array<{ id: string; sortMs: number; seq: number; protected: boolean }> = [];

@@ -138,7 +138,7 @@ test("JsonlStreamParser flags bwrap across >30 commands, started->completed item
     type: "item.started",
     item: { id: "split-1", type: "command_execution", command: "bwrap --ro-bind / / --tmpfs /tmp -- vite build" },
   }));
-  assert.equal(idParser.getSnapshot().isolatedBwrapDetected, false);
+  assert.equal(idParser.getSnapshot().isolatedBwrapDetected, true);
   idParser.parseLine(JSON.stringify({
     type: "item.completed",
     item: { id: "split-1", type: "command_execution", exit_code: 0 },

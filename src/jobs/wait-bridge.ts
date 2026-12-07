@@ -10,17 +10,33 @@ const HEARTBEAT_INTERVAL_MS = 10_000;
 const HEARTBEAT_TTL_MS = 60_000;
 const HEARTBEAT_NAME = /^supervisor-\d+\.hb$/;
 
+export interface WaitRunningContext {
+  timeout_seconds?: number;
+  deadline_at?: number;
+  verify_step?: string;
+  files_touched_count?: number;
+  command_started_at?: number;
+  command_repeat_count?: number;
+  command_repeat_since?: number;
+}
+
 const WAIT_SCRIPT = `import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("./", import.meta.url));
 const jobs = root + "jobs/";
 const [jobId, flag, seconds] = process.argv.slice(2);
 const timeout = flag === "--timeout" ? Number(seconds) : undefined;
-const finish = (code, record) => { fs.writeSync(1, JSON.stringify(record, null, 2) + "\\n"); process.exit(code); };
+const finish = (code, record) => {
+  const pretty = JSON.stringify(record, null, 2);
+  const out = pretty.length > 4096 ? JSON.stringify(record) : pretty;
+  fs.writeSync(1, out + "\\n");
+  process.exit(code);
+};
 if (!/^[A-Za-z0-9_-]+$/.test(jobId ?? "") || (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)))
   finish(1, { error: "Usage: wait.mjs <jobId> [--timeout <positive seconds>]" });
 const started = Date.now();
 let seen = false, lastOwnerCheck = -Infinity, lastProgress = started, lastPhase, lastKey, owner, missingSince;
+let lastVerifyStep, timeoutWarned = false, parseErrorSince, parseRetry;
 const readRecord = () => JSON.parse(fs.readFileSync(jobs + jobId + ".json", "utf8"));
 const checkOwner = () => {
   if (!owner || Date.now() - lastOwnerCheck < 2000) return;
@@ -46,48 +62,96 @@ const checkOwner = () => {
   }
 };
 const tick = () => {
+  const now = Date.now();
   try {
     const record = readRecord();
+    parseErrorSince = undefined;
+    clearTimeout(parseRetry);
     seen = true;
     owner = { heartbeat_file: record.heartbeat_file, heartbeat_ttl_ms: record.heartbeat_ttl_ms, owner_pid: record.owner_pid };
     missingSince = undefined;
     if (record.status !== "running") finish(0, record.brief ?? record);
-    const urgent = record.phase !== lastPhase && ["reconnecting", "finalizing"].includes(record.phase);
+    const phase = record.phase ?? "-";
+    const verifyStep = typeof record.verify_step === "string" ? record.verify_step : "";
+    const filesTouched = Number.isInteger(record.files_touched_count) && record.files_touched_count > 0 ? record.files_touched_count : 0;
+    const timeoutSec = Number.isFinite(record.timeout_seconds) && record.timeout_seconds > 0 ? record.timeout_seconds : 0;
+    const deadlineAt = Number.isFinite(record.deadline_at) ? record.deadline_at
+      : timeoutSec > 0 && Number.isFinite(record.started_at) ? record.started_at + timeoutSec * 1000 : NaN;
+    const remainingSec = Math.max(0, Math.ceil((deadlineAt - now) / 1000));
+    const warnWindow = timeoutSec > 0 ? Math.min(600, Math.floor(timeoutSec * 0.2)) : 0;
+    const nearTimeout = remainingSec > 0 && remainingSec <= warnWindow;
+    const cmdElapsedSec = Number.isFinite(record.command_started_at)
+      ? Math.max(0, Math.floor((now - record.command_started_at) / 1000)) : 0;
+    const repeatCount = Number.isInteger(record.command_repeat_count) ? record.command_repeat_count : 0;
+    const repeatElapsedSec = Number.isFinite(record.command_repeat_since)
+      ? Math.max(0, Math.floor((now - record.command_repeat_since) / 1000)) : 0;
+    const phaseUrgent = record.phase !== lastPhase && ["reconnecting", "finalizing"].includes(record.phase);
+    const verifyMilestone = phase === "verifying" && (lastPhase !== "verifying" || verifyStep && verifyStep !== lastVerifyStep);
+    const timeoutMilestone = nearTimeout && !timeoutWarned;
+    const urgent = phaseUrgent || verifyMilestone || timeoutMilestone;
     lastPhase = record.phase;
-    if (urgent || Date.now() - lastProgress >= 60000) {
-      lastProgress = Date.now();
-      const elapsedSec = Math.max(0, Math.floor((Date.now() - (record.started_at ?? started)) / 1000));
-      const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 120);
-      const phase = record.phase ?? "-";
+    lastVerifyStep = verifyStep;
+    if (timeoutMilestone) timeoutWarned = true;
+    if (urgent || now - lastProgress >= 60000) {
+      lastProgress = now;
+      const elapsedSec = Math.max(0, Math.floor((now - (record.started_at ?? started)) / 1000));
+      const act = String(record.current_activity ?? "").replace(/\\s+/g, " ").slice(0, 120).replace(/[\\uD800-\\uDBFF]$/, "");
       const reconnects = record.reconnect_count ?? 0;
-      const key = phase + "\\0" + act + "\\0" + reconnects;
+      const key = phase + "\\0" + act + "\\0" + reconnects + "\\0" + verifyStep + "\\0" + filesTouched;
+      const isFull = urgent || key !== lastKey;
       const reconnectText = reconnects > 0 ? " reconnects=" + reconnects : "";
+      const filesText = filesTouched > 0 ? " files=" + filesTouched : "";
+      const verifyTag = !isFull && verifyStep ? " verify=" + verifyStep : "";
       const activityAt = typeof record.last_activity_at === "string" ? Date.parse(record.last_activity_at) : NaN;
-      const hasActivity = Number.isFinite(activityAt);
-      const idleSec = hasActivity ? Math.max(0, Math.floor((Date.now() - activityAt) / 1000)) : 0;
-      const idleSuffix = !urgent && hasActivity
-        ? (idleSec >= 600 ? " (idle " + idleSec + "s; possible stall)" : key === lastKey ? " (idle " + idleSec + "s)" : "")
-        : "";
-      const line = urgent || key !== lastKey
-        ? "[commandcodex] " + elapsedSec + "s phase=" + phase + reconnectText + (act ? " " + act : "")
-        : "[hb] " + elapsedSec + "s " + phase + reconnectText;
-      fs.writeSync(2, line + idleSuffix + "\\n");
+      const notes = [];
+      if (cmdElapsedSec >= 600) notes.push("same cmd " + Math.floor(cmdElapsedSec / 60) + "m");
+      if (repeatCount >= 5 || repeatCount >= 3 && repeatElapsedSec >= 300)
+        notes.push("repeated x" + repeatCount + (repeatElapsedSec >= 60 ? " over " + Math.floor(repeatElapsedSec / 60) + "m" : ""));
+      if (nearTimeout) notes.push("timeout in " + (remainingSec >= 120 ? Math.ceil(remainingSec / 60) + "m" : remainingSec + "s"));
+      if (!phaseUrgent && Number.isFinite(activityAt)) {
+        const idleSec = Math.max(0, Math.floor((now - activityAt) / 1000));
+        if (idleSec >= 600) notes.push("idle " + idleSec + "s; possible stall");
+        else if (key === lastKey) notes.push("idle " + idleSec + "s");
+      }
+      const line = isFull
+        ? "[commandcodex] " + elapsedSec + "s phase=" + phase + reconnectText + filesText + (act ? " " + act : "")
+        : "[hb] " + elapsedSec + "s " + phase + reconnectText + verifyTag + filesText;
+      fs.writeSync(2, line + (notes.length ? " (" + notes.join("; ") + ")" : "") + "\\n");
       lastKey = key;
     }
     checkOwner();
   } catch (err) {
-    if (err.code !== "ENOENT") finish(1, { job_id: jobId, error: err.message });
-    if (seen) {
-      missingSince ??= Date.now();
-      checkOwner();
-      if (Date.now() - missingSince >= 5000) finish(1, { job_id: jobId, error: "Job file disappeared while waiting" });
+    if (err instanceof SyntaxError) {
+      parseErrorSince ??= now;
+      const retryMs = 2000 - (now - parseErrorSince);
+      if (retryMs <= 0) finish(1, { job_id: jobId, error: err.message });
+      clearTimeout(parseRetry);
+      parseRetry = setTimeout(tick, retryMs);
+    } else if (err.code !== "ENOENT") {
+      finish(1, { job_id: jobId, error: err.message });
+    } else {
+      parseErrorSince = undefined;
+      clearTimeout(parseRetry);
+      if (seen) {
+        missingSince ??= now;
+        checkOwner();
+        if (now - missingSince >= 5000) finish(1, { job_id: jobId, error: "Job file disappeared while waiting" });
+      }
     }
   }
-  if (!seen && Date.now() - started >= 5000) finish(1, { job_id: jobId, error: "Job file did not appear within 5s" });
+  if (!seen && parseErrorSince === undefined && now - started >= 5000) finish(1, { job_id: jobId, error: "Job file did not appear within 5s" });
   if (timeout !== undefined && Date.now() - started >= timeout * 1000) finish(124, { job_id: jobId, status: "timed_out", error: "Wait timed out; job may still be running (check worker_status or worker_wait)" });
 };
-try { fs.watch(jobs, tick).on("error", () => {}); } catch {}
-setInterval(tick, 500);
+let watched = false, poll;
+const pollForUpdates = () => {
+  clearInterval(poll);
+  poll = setInterval(tick, watched ? 2000 : 500);
+};
+try {
+  fs.watch(jobs, tick).on("error", () => { watched = false; pollForUpdates(); });
+  watched = true;
+} catch {}
+pollForUpdates();
 tick();
 `;
 
@@ -159,7 +223,7 @@ export class WaitBridge {
     return this.ready && readWaitRecord(this.waitDir, jobId)?.status === "running";
   }
 
-  writeRunning(meta: JobMeta): void {
+  writeRunning(meta: JobMeta, ctx?: WaitRunningContext): void {
     if (!this.ready) return;
     this.runningIds.add(meta.job_id);
     this.ensureHeartbeat();
@@ -167,11 +231,11 @@ export class WaitBridge {
       heartbeat_file: this.hbFile, heartbeat_ttl_ms: HEARTBEAT_TTL_MS,
       started_at: Date.parse(meta.created_at), reconnect_count: meta.reconnect_count,
       phase: meta.phase, current_activity: meta.current_activity, last_activity_at: meta.last_activity_at,
-      updated_at: meta.updated_at });
+      updated_at: meta.updated_at, ...ctx });
   }
 
   /** Pre-seed a detached runner's heartbeat and bridge record before the runner finishes booting. */
-  writeDetachedRunning(meta: JobMeta, runnerPid: number): void {
+  writeDetachedRunning(meta: JobMeta, runnerPid: number, ctx?: WaitRunningContext): void {
     if (!this.ready) return;
     const hbFile = `supervisor-${runnerPid}.hb`;
     const hbPath = path.join(this.waitDir, hbFile);
@@ -181,7 +245,9 @@ export class WaitBridge {
       heartbeat_file: hbFile, heartbeat_ttl_ms: HEARTBEAT_TTL_MS,
       started_at: Date.parse(meta.created_at), reconnect_count: meta.reconnect_count,
       phase: meta.phase, current_activity: meta.current_activity, last_activity_at: meta.last_activity_at,
-      updated_at: meta.updated_at });
+      updated_at: meta.updated_at, ...ctx });
+    this.runningIds.delete(meta.job_id);
+    if (!this.runningIds.size) this.stopHeartbeat(false);
   }
 
   writeTerminal(brief: JobBrief): void {

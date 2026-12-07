@@ -1,5 +1,6 @@
 import type { ParsedEvent, TokenUsage } from "../types.js";
 import { StringDecoder } from "node:string_decoder";
+import { LINE_TRUNCATED_SUFFIX } from "./process-group.js";
 
 export interface JsonlSnapshot {
   reconnectCount: number;
@@ -14,6 +15,8 @@ export interface JsonlSnapshot {
   errors: string[];
   warnings: string[];
   reasoningBlocks: string[];
+  reasoningTruncated: boolean;
+  oversizedAgentMessageTruncated: boolean;
   isolatedBwrapDetected: boolean;
   turnFailed: boolean;
   turnCompleted: boolean;
@@ -23,6 +26,8 @@ const MAX_COMMANDS = 30;
 const MAX_ACTIVITY = 25;
 const MAX_RAW_TAIL = 40;
 const MAX_ERRORS = 20;
+const MAX_REASONING_BLOCKS = 500;
+const MAX_REASONING_BYTES = 2 * 1024 * 1024;
 const MODEL_MISMATCH_WARNING = "model_mismatch_on_resume";
 
 function isModelMismatchAdvisory(text: string): boolean {
@@ -527,7 +532,9 @@ export class JsonlStreamParser {
   private readonly rawTailLines: string[] = [];
   private readonly errors: string[] = [];
   private readonly warnings = new Set<string>();
-  private readonly reasoning: { id?: string; text: string }[] = [];
+  private readonly reasoning: { id?: string; text: string; bytes: number }[] = [];
+  private reasoningTruncated = false;
+  private oversizedAgentMessageTruncated = false;
   private readonly pendingCommands = new Map<string, string | string[]>();
   private isolatedBwrapDetected = false;
   private turnFailed = false;
@@ -536,19 +543,25 @@ export class JsonlStreamParser {
   private lastReconnectError?: string;
 
   private captureReasoning(text: string, id?: string): void {
-    const maxBytes = 128 * 1024;
-    const bytes = Buffer.from(text, "utf8");
-    const bounded = bytes.length > maxBytes
-      ? new StringDecoder("utf8").write(bytes.subarray(0, maxBytes)) : text;
+    let bytes = Buffer.byteLength(text);
+    let bounded = text;
+    if (bytes > MAX_REASONING_BYTES) {
+      bounded = new StringDecoder("utf8").write(Buffer.from(text, "utf8").subarray(0, MAX_REASONING_BYTES));
+      bytes = Buffer.byteLength(bounded);
+      this.reasoningTruncated = true;
+    }
     let index = id ? this.reasoning.findIndex((entry) => entry.id === id) : -1;
     if (index < 0) index = this.reasoning.findIndex((entry) => entry.text === bounded);
     if (index < 0 && !id && this.reasoning.at(-1) && bounded.startsWith(this.reasoning.at(-1)!.text)) {
       index = this.reasoning.length - 1;
     }
     if (index >= 0) this.reasoning.splice(index, 1);
-    this.reasoning.push({ id, text: bounded });
-    let total = this.reasoning.reduce((sum, entry) => sum + Buffer.byteLength(entry.text), 0);
-    while (this.reasoning.length > 80 || total > maxBytes) total -= Buffer.byteLength(this.reasoning.shift()!.text);
+    this.reasoning.push({ id, text: bounded, bytes });
+    let total = this.reasoning.reduce((sum, entry) => sum + entry.bytes, 0);
+    while (this.reasoning.length > MAX_REASONING_BLOCKS || total > MAX_REASONING_BYTES) {
+      total -= this.reasoning.shift()!.bytes;
+      this.reasoningTruncated = true;
+    }
   }
 
   push(chunk: string): ParsedEvent[] {
@@ -573,19 +586,66 @@ export class JsonlStreamParser {
     return [this.parseLine(remaining)];
   }
 
-  parseLine(line: string): ParsedEvent {
+  parseTruncatedLine(prefix: string): ParsedEvent {
     const timestamp = new Date().toISOString();
-    pushBounded(this.rawTailLines, line, MAX_RAW_TAIL);
+    this.warnings.add("oversized_jsonl_line_truncated");
+    let depth = 0;
+    let inItem = false;
+    let key: string | undefined;
+    let eventType: string | undefined;
+    let itemType: string | undefined;
+    let id: string | undefined;
+    for (const [token] of prefix.matchAll(/"[^"\\]*(?:\\[\s\S][^"\\]*)*"?|[{}\[\],]/g)) {
+      if (token === "{" || token === "[") {
+        if (depth === 1 && key === '"item"' && token === "{") {
+          inItem = true;
+          key = undefined;
+        }
+        depth++;
+      } else if (token === "}" || token === "]") {
+        if (depth === 2) inItem = false;
+        depth--;
+      } else if (token === ",") {
+        key = undefined;
+      } else if (depth === 1 || (depth === 2 && inItem)) {
+        if (!key) key = token;
+        else if (key === '"type"') {
+          if (inItem) itemType = token;
+          else eventType = token;
+        } else if (inItem && key === '"id"') id = token;
+      }
+      if (eventType && itemType && id) break;
+    }
+    if (itemType === '"agent_message"' || itemType === '"assistant_message"') {
+      this.oversizedAgentMessageTruncated = true;
+    } else if (eventType === '"item.completed"' && (itemType === '"command_execution"' || itemType === '"command"')) {
+      let itemId: string | undefined;
+      try { if (id) itemId = asString(JSON.parse(id)); } catch {}
+      if (itemId) {
+        const pending = this.pendingCommands.get(itemId);
+        if (pending && isIsolatedBwrapCommand(pending)) this.isolatedBwrapDetected = true;
+        this.pendingCommands.delete(itemId);
+      }
+      return { kind: "command", timestamp, itemId, status: "completed", command: "(oversized output truncated)" };
+    }
+    return { kind: "warning", timestamp, text: "Oversized JSONL line truncated" };
+  }
+
+  parseLine(line: string): ParsedEvent {
+    if (line.endsWith(LINE_TRUNCATED_SUFFIX)) return this.parseTruncatedLine(line.slice(0, -LINE_TRUNCATED_SUFFIX.length));
+    const timestamp = new Date().toISOString();
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
+      pushBounded(this.rawTailLines, line, MAX_RAW_TAIL);
       pushBounded(this.recentActivity, line.slice(0, 200), MAX_ACTIVITY);
       return { kind: "raw", timestamp, text: line };
     }
 
     const obj = asRecord(parsed);
+    if ((asRecord(obj?.item) ?? obj)?.type !== "reasoning") pushBounded(this.rawTailLines, line, MAX_RAW_TAIL);
     if (!obj) {
       return { kind: "raw", timestamp, text: line };
     }
@@ -650,7 +710,7 @@ export class JsonlStreamParser {
       return { kind: "warning", timestamp, text: warnMsg, raw: obj };
     }
 
-    if (type.startsWith("item.") || asRecord(obj.item)) {
+    if (type.startsWith("item.") || asRecord(obj.item) || type === "reasoning") {
       return this.parseItemEvent(type, obj, timestamp);
     }
 
@@ -718,7 +778,7 @@ export class JsonlStreamParser {
         asString(item.text) ?? extractTextFromContent(item.content);
       if (text) {
         this.captureReasoning(text, asString(item.id));
-        pushBounded(this.recentActivity, `thinking: ${text.slice(0, 120)}`, MAX_ACTIVITY);
+        pushBounded(this.recentActivity, "thinking", MAX_ACTIVITY);
       }
       return { kind: "reasoning", timestamp, text, status, raw: obj };
     }
@@ -856,7 +916,9 @@ export class JsonlStreamParser {
       errors: [...this.errors],
       warnings: [...this.warnings],
       reasoningBlocks: this.reasoning.map((entry) => entry.text),
-      isolatedBwrapDetected: this.isolatedBwrapDetected,
+      reasoningTruncated: this.reasoningTruncated,
+      oversizedAgentMessageTruncated: this.oversizedAgentMessageTruncated,
+      isolatedBwrapDetected: this.isolatedBwrapDetected || [...this.pendingCommands.values()].some((cmd) => isIsolatedBwrapCommand(cmd)),
       turnFailed: this.turnFailed,
       turnCompleted: this.turnCompleted,
     };

@@ -286,7 +286,7 @@ test("a clipped generic worker line persists a warning and omits unsupported mod
       'console.log(JSON.stringify({text:"x".repeat(300000)}));',
       'console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"done"}}));',
     ].join("\n")],
-  });
+  }, 256 * 1024);
   f.registry.register(driver);
   const job = await f.manager.send({ cwd: f.cwd, worker: driver.name, message: "noisy", reasoningEffort: "high", waitSeconds: 5 });
   assert.equal(job.status, "completed");
@@ -298,7 +298,7 @@ test("a clipped generic worker line persists a warning and omits unsupported mod
   assert.equal(Object.hasOwn(meta, "reasoning_effort"), false);
   const lines = fs.readFileSync(f.store.artifactPath(job.job_id, "events.jsonl"), "utf8").trimEnd().split("\n");
   assert.deepEqual(JSON.parse(lines[0]), { type: "warning", message: "...(oversized JSONL line truncated)" });
-  assert.ok(lines[1].endsWith("...(line truncated)"));
+  assert.deepEqual(JSON.parse(lines[1]), { type: "item.completed", item: { type: "agent_message", text: "done" } });
 
   for (const capabilities of [undefined, { resume: false, readOnly: false, model: true, reasoningEffort: true }]) {
     f.registry.register({ name: "custom", capabilities, checkHealth: () => driver.checkHealth(),

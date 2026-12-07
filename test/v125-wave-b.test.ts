@@ -158,8 +158,9 @@ test("bounded lines report actual clipping once, including at chunk and UTF-8 bo
   ]);
 });
 
-for (const [name, limit] of [["codex", 4 * 1024 * 1024], ["generic", 256 * 1024]] as const) {
+for (const name of ["codex", "generic"]) {
   test(name + " signals each clipped line before delivering its prefix", async (t) => {
+    const limit = 64;
     const dir = tempDir(t);
     const bin = path.join(dir, "lines.mjs");
     fs.writeFileSync(bin, [
@@ -167,17 +168,17 @@ for (const [name, limit] of [["codex", 4 * 1024 * 1024], ["generic", 256 * 1024]
       "const limit = Number(process.env.LINE_BYTES);",
       'process.stdout.write("x".repeat(limit) + "\\n" + "y".repeat(limit + 1) + "\\nafter\\n");',
     ].join("\n"), { mode: 0o755 });
-    const driver = name === "codex" ? new CodexExecDriver(bin) : new GenericExecDriver({ name, command: bin });
-    const calls: (number | string)[] = [];
+    const driver = name === "codex" ? new CodexExecDriver(bin, limit) : new GenericExecDriver({ name, command: bin }, limit);
+    const calls: (number | string | boolean | undefined)[] = [];
     const result = await new Promise<DriverExitResult>((resolve) => {
       driver.start({ ...request, cwd: dir, env: { ...process.env, LINE_BYTES: String(limit) } }, {
         onLineTruncated: () => calls.push("truncated"),
-        onStdoutLine: (line) => calls.push(line.length, line.slice(-19)),
+        onStdoutLine: (line, truncated) => calls.push(line.length, line.slice(-19), truncated),
         onStderrChunk() {}, onExit: resolve,
       });
     });
     assert.equal(result.exitCode, 0, result.error);
-    assert.deepEqual(calls, [limit, "x".repeat(19), "truncated", limit + 19, "...(line truncated)", 5, "after"]);
+    assert.deepEqual(calls, [limit, "x".repeat(19), false, "truncated", limit + 19, "...(line truncated)", true, 5, "after", false]);
   });
 }
 

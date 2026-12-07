@@ -1,5 +1,7 @@
 import { StringDecoder } from "node:string_decoder";
 
+export const LINE_TRUNCATED_SUFFIX = "...(line truncated)";
+
 /** Send SIGKILL to the child process group, falling back to the single pid. */
 export function forceKillProcessGroup(pid: number | undefined): void {
   if (!pid || pid <= 0) return;
@@ -58,7 +60,7 @@ export function createBoundedLineReader(
       ? new StringDecoder("utf8").write(bytes)
       : bytes.toString("utf8");
     length = 0;
-    onLine(text.replace(/\r$/, "") + (truncated ? "...(line truncated)" : ""), truncated);
+    onLine(text.replace(/\r$/, "") + (truncated ? LINE_TRUNCATED_SUFFIX : ""), truncated);
   };
 
   return {

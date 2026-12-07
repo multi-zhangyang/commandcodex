@@ -132,7 +132,7 @@ process.stdin.on("end", async () => {
   }));
   console.log(JSON.stringify({
     type: "turn.completed",
-    usage: { input_tokens: isResume ? 150 : 100, cached_input_tokens: isResume ? 120 : 60, output_tokens: isResume ? 15 : 10 }
+    usage: { input_tokens: isResume ? 150 : 100, cached_input_tokens: isResume ? 100 : 60, output_tokens: isResume ? 15 : 10 }
   }));
 });
 `;
@@ -283,7 +283,7 @@ test("detached job survives MCP server restart, keeps wait.mjs alive, re-attache
   assert.equal(turn2.turn_number, 2);
   assert.equal(turn2.resumed_session, true);
   assert.equal(turn2.session_id, "sess-detached-1");
-  assert.deepEqual(turn2.turn_usage, tokens(50, 60, 5));
+  assert.deepEqual(turn2.turn_usage, tokens(50, 40, 5));
 });
 
 test("a peer MCP started before the job keeps cancellation pending until the worker and its descendants exit", {
@@ -526,16 +526,16 @@ test("stale lock reclamation serializes contenders and recovers an expired recla
   fs.writeFileSync(guard, "{incomplete");
   fs.utimesSync(guard, expired, expired);
 
-  const unlink = fs.unlinkSync;
+  const rename = fs.renameSync;
   let attempted = false;
   let blocked: unknown;
-  t.mock.method(fs, "unlinkSync", (target: fs.PathLike) => {
-    if (target === file && !attempted) {
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (from === file && !attempted) {
       attempted = true;
       try { acquireFileLock(file, 0); }
       catch (err) { blocked = err; }
     }
-    unlink(target);
+    rename(from, to);
   });
   const owner = acquireFileLock(file, 0);
   assert.equal(attempted, true);
@@ -1090,7 +1090,7 @@ test("compact status lists preview terminal replies and cap review scope while f
   const row = compact.jobs[0];
   assert.equal(row.last_message.length, 240);
   assert.doesNotMatch(row.last_message, /\s{2,}|[\r\n\t]/);
-  assert.equal(row.last_message_truncated, true);
+  assert.equal(row.last_message_truncated, undefined);
   assert.equal(row.last_message_file, brief.last_message_file);
   assert.equal(row.git_evidence.turn_diff_stat, undefined);
   assert.deepEqual(row.review_scope, { scope_files: files.slice(0, 20), scope_files_count: 25 });
@@ -1293,7 +1293,7 @@ if (args[1] === "install") fs.copyFileSync(path.join(args[2], "mcp_config.json")
   const report = JSON.parse(stdout);
   assert.equal(report.default_workspace_network, false);
   assert.equal(report.detach_jobs, true);
-  assert.equal(report.max_brief_chars, 4800);
+  assert.equal(report.max_brief_chars, 6000);
   assert.equal(report.codex_config_exists, true);
   assert.equal(report.codex_config_path, path.join(codexDir, "config.toml"));
   assert.deepEqual(report.codex_config, {

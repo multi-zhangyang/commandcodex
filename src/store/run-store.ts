@@ -59,13 +59,17 @@ export function aggregateConversationUsage(metas: JobMeta[]): ConversationUsageS
 }
 
 export function historyRow(meta: JobMeta, brief?: JobBrief): HistoryRow {
+  const preview = brief?.last_message?.replace(/\s+/g, " ");
   return { job_id: meta.job_id, worker: meta.worker, kind: meta.kind, status: meta.status,
     conversation_id: meta.conversation_id, session_id: meta.session_id, turn_number: meta.turn_number,
     timeline_sequence: meta.timeline_sequence, created_at: meta.created_at, duration_ms: meta.duration_ms,
     permission_mode: meta.permission_mode, model: meta.model, reasoning_effort: meta.reasoning_effort, usage: meta.usage,
     turn_usage: meta.turn_usage, session_usage: meta.session_usage,
+    ...(meta.turn_usage_unavailable_reason === undefined ? {} : { turn_usage_unavailable_reason: meta.turn_usage_unavailable_reason }),
+    ...(meta.usage_delta_since_last_recorded === undefined ? {} : { usage_delta_since_last_recorded: meta.usage_delta_since_last_recorded }),
+    ...(meta.usage_delta_since_job_id === undefined ? {} : { usage_delta_since_job_id: meta.usage_delta_since_job_id }),
     review_verdict: meta.review_result?.verdict, has_turn_diff: meta.has_turn_diff, has_reasoning: meta.has_reasoning,
-    last_message_preview: brief?.last_message?.replace(/\s+/g, " ").slice(0, 240) || undefined };
+    last_message_preview: preview && preview.length > 240 ? safeSliceHead(preview, 237) + "..." : preview || undefined };
 }
 
 /** Recent request costs and cache use, not an estimate of context window occupancy. */
@@ -89,7 +93,10 @@ export function computeRecentTrend(metas: JobMeta[]) {
   };
 }
 
-const DEFAULT_INSPECT_MAX_CHARS = 12_000;
+export const DEFAULT_INSPECT_MAX_CHARS = 20_000;
+const EVENT_TAIL_BYTES = 256 * 1024;
+const CRITICAL_EVENT_TYPES = new Set(["thread.started", "session.started", "turn.completed", "turn.failed", "error"]);
+const MARKDOWN_FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 
 type LogFile = "events.jsonl" | "stderr.log";
 
@@ -97,6 +104,7 @@ interface LogState {
   bytes: number;
   truncated: boolean;
   endsWithNewline: boolean;
+  tailBytes: number;
 }
 
 function formatTimestampForId(date: Date): string {
@@ -117,39 +125,68 @@ function writeFileAtomic(filePath: string, content: string): void {
     dir,
     `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`,
   );
-  fs.writeFileSync(tmpPath, content, "utf8");
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch {}
+    throw err;
+  }
+}
+
+export function safeSliceHead(text: string, maxChars: number): string {
+  const head = text.slice(0, Math.max(0, maxChars));
+  const last = head.charCodeAt(head.length - 1);
+  return last >= 0xD800 && last <= 0xDBFF ? head.slice(0, -1) : head;
+}
+
+export function safeSliceTail(text: string, maxChars: number): string {
+  const length = Math.floor(maxChars);
+  if (!(length > 0)) return "";
+  const start = Math.max(0, text.length - length);
+  const first = text.charCodeAt(start);
+  return text.slice(first >= 0xDC00 && first <= 0xDFFF ? start + 1 : start);
 }
 
 export function truncateTail(text: string, maxChars: number): {
   content: string;
   truncated: boolean;
 } {
-  if (text.length <= maxChars) {
-    return { content: text, truncated: false };
-  }
-  return {
-    content: text.slice(text.length - maxChars),
-    truncated: true,
-  };
+  const content = safeSliceTail(text, maxChars);
+  return { content, truncated: content.length < text.length };
 }
 
 export function truncateHead(text: string, maxChars: number): {
   content: string;
   truncated: boolean;
 } {
-  if (text.length <= maxChars) {
-    return { content: text, truncated: false };
-  }
-  return {
-    content: text.slice(0, maxChars),
-    truncated: true,
-  };
+  const content = safeSliceHead(text, maxChars);
+  return { content, truncated: content.length < text.length };
 }
 
-function trimTrailingHighSurrogate(text: string): string {
-  const last = text.charCodeAt(text.length - 1);
-  return last >= 0xD800 && last <= 0xDBFF ? text.slice(0, -1) : text;
+export function paginateText(text: string, maxChars: number, offset = 0, preferLines = false) {
+  offset = Math.min(text.length, Math.max(0, Math.floor(offset) || 0));
+  const first = text.charCodeAt(offset);
+  if (offset > 0 && first >= 0xDC00 && first <= 0xDFFF) offset++;
+  let content = safeSliceHead(text.slice(offset), maxChars);
+  const truncated = offset + content.length < text.length;
+  if (preferLines && truncated) {
+    const boundary = content.lastIndexOf("\n") + 1;
+    if (boundary > 0) content = safeSliceHead(content, boundary);
+  }
+  return { content, truncated, total_chars: text.length, offset, returned_chars: content.length,
+    ...(truncated ? { next_offset: offset + content.length } : {}) };
+}
+
+export function readFileRange(fd: number, offset: number, length: number, chunkBytes = length): Buffer {
+  const buffer = Buffer.alloc(length);
+  let read = 0;
+  while (read < length) {
+    const count = fs.readSync(fd, buffer, read, Math.min(chunkBytes, length - read), offset + read);
+    if (count === 0) break;
+    read += count;
+  }
+  return buffer.subarray(0, read);
 }
 
 function findStraddlingMarkdownLinkStart(text: string, maxChars: number): number | undefined {
@@ -172,7 +209,7 @@ function findStraddlingMarkdownLinkStart(text: string, maxChars: number): number
       pos += 1;
     }
     if (depth === 0) {
-      if (openBracket > 0 && pos > maxChars) return openBracket;
+      if (pos > maxChars) return openBracket > 0 ? openBracket : undefined;
       i = pos;
     } else {
       i = openBracket + 1;
@@ -181,7 +218,58 @@ function findStraddlingMarkdownLinkStart(text: string, maxChars: number): number
   return undefined;
 }
 
-/** Prefer paragraph or line boundaries and avoid slicing inside Markdown links when truncating briefs. */
+function lineEnd(text: string, start: number): number {
+  const end = text.indexOf("\n", start);
+  return end < 0 ? text.length : end;
+}
+
+function isTableDivider(line: string): boolean {
+  const row = line.trim();
+  return row.includes("|") && row.replace(/^\||\|$/g, "").split("|").every((cell) => /^:?-+:?$/.test(cell.trim()));
+}
+
+function cutMarkdown(text: string, cut: number, maxChars: number): string {
+  let fence: { start: number; end: number; marker: string } | undefined;
+  let start = 0;
+  while (start < cut) {
+    const end = lineEnd(text, start);
+    const line = text.slice(start, end).replace(/\r$/, "");
+    const match = MARKDOWN_FENCE.exec(line);
+    if (fence) {
+      if (match && match[1][0] === fence.marker[0] && match[1].length >= fence.marker.length &&
+          !match[2].trim() && end <= cut) fence = undefined;
+    } else if (match && (match[1][0] !== "`" || !match[2].includes("`"))) {
+      fence = { start, end, marker: match[1] };
+    } else if (line.includes("|")) {
+      const dividerEnd = lineEnd(text, end + 1);
+      if (isTableDivider(text.slice(end + 1, dividerEnd))) {
+        let lastRowEnd = dividerEnd;
+        while (lastRowEnd + 1 < cut) {
+          const rowEnd = lineEnd(text, lastRowEnd + 1);
+          const row = text.slice(lastRowEnd + 1, rowEnd);
+          if (!row.includes("|") || MARKDOWN_FENCE.test(row)) break;
+          if (rowEnd > cut) {
+            cut = lastRowEnd === dividerEnd ? start : lastRowEnd;
+            break;
+          }
+          lastRowEnd = rowEnd;
+        }
+        if (lastRowEnd === dividerEnd) return safeSliceHead(text, start).trimEnd();
+        start = lastRowEnd + 1;
+        continue;
+      }
+    }
+    start = end + 1;
+  }
+  if (!fence) return safeSliceHead(text, cut).replace(/\r$/, "");
+
+  const before = safeSliceHead(text, fence.start).trimEnd();
+  if (before.length >= Math.ceil(maxChars * 0.4)) return before;
+  const closer = "\n" + fence.marker;
+  const boundary = text.lastIndexOf("\n", Math.min(cut, maxChars - closer.length));
+  return boundary >= fence.end ? safeSliceHead(text, boundary).replace(/\r$/, "") + closer : before;
+}
+
 export function truncateHeadAtBoundary(text: string, maxChars: number): {
   content: string;
   truncated: boolean;
@@ -192,31 +280,22 @@ export function truncateHeadAtBoundary(text: string, maxChars: number): {
   if (maxChars <= 0) {
     return { content: "", truncated: true };
   }
-  const head = text.slice(0, maxChars);
-  if (text[maxChars] === "\n") {
-    return { content: trimTrailingHighSurrogate(head.replace(/\r$/, "")), truncated: true };
+  const head = safeSliceHead(text, maxChars);
+  let cut = head.length;
+  if (text[cut] !== "\n") {
+    const paragraph = head.lastIndexOf("\n\n");
+    const line = head.lastIndexOf("\n");
+    if (paragraph >= Math.floor(maxChars * 0.65)) cut = safeSliceHead(head, paragraph).trimEnd().length;
+    else if (line >= Math.floor(maxChars * 0.5)) cut = line;
+    else {
+      const link = findStraddlingMarkdownLinkStart(text, cut);
+      if (link !== undefined) {
+        const before = safeSliceHead(head, link).trimEnd();
+        if (before) cut = before.length;
+      }
+    }
   }
-
-  const minKeep = Math.floor(maxChars * 0.5);
-  const paragraphMin = Math.floor(maxChars * 0.65);
-
-  const paragraphCut = head.lastIndexOf("\n\n");
-  if (paragraphCut >= paragraphMin) {
-    return { content: trimTrailingHighSurrogate(head.slice(0, paragraphCut).trimEnd()), truncated: true };
-  }
-
-  const lineCut = head.lastIndexOf("\n");
-  if (lineCut >= minKeep) {
-    return { content: trimTrailingHighSurrogate(head.slice(0, lineCut).replace(/\r$/, "")), truncated: true };
-  }
-
-  const straddlingLink = findStraddlingMarkdownLinkStart(text, maxChars);
-  if (straddlingLink !== undefined) {
-    const beforeLink = head.slice(0, straddlingLink).trimEnd();
-    if (beforeLink) return { content: trimTrailingHighSurrogate(beforeLink), truncated: true };
-  }
-
-  return { content: trimTrailingHighSurrogate(head), truncated: true };
+  return { content: cutMarkdown(text, cut, maxChars), truncated: true };
 }
 
 /**
@@ -227,7 +306,7 @@ export class RunStore {
 
   constructor(
     readonly runsDir: string,
-    readonly maxLogBytes = 10 * 1024 * 1024,
+    readonly maxLogBytes = 50 * 1024 * 1024,
   ) {
     if (!Number.isSafeInteger(maxLogBytes) || maxLogBytes <= 0) {
       throw new RangeError("maxLogBytes must be a positive safe integer");
@@ -333,10 +412,12 @@ export class RunStore {
     const marker = file === "events.jsonl"
       ? `${JSON.stringify({ type: "warning", message })}\n`
       : `${message}\n`;
-    const state = this.getLogState(filePath, marker);
-    if (state.truncated) return { truncated: true };
-
     const bytes = Buffer.byteLength(text, "utf8");
+    const state = this.getLogState(filePath, file);
+    if (state.truncated) {
+      if (file === "events.jsonl") this.appendCriticalEvent(filePath, state, text, bytes);
+      return { truncated: true };
+    }
     const remaining = Math.max(0, this.maxLogBytes - state.bytes);
     if (bytes < remaining) {
       fs.appendFileSync(filePath, text, "utf8");
@@ -358,21 +439,39 @@ export class RunStore {
     state.bytes += Buffer.byteLength(append, "utf8");
     state.endsWithNewline = true;
     state.truncated = true;
+    if (file === "events.jsonl" && bytes > remaining) this.appendCriticalEvent(filePath, state, text, bytes);
     return { truncated: true };
   }
 
-  private getLogState(filePath: string, marker: string): LogState {
+  private appendCriticalEvent(filePath: string, state: LogState, text: string, bytes: number): void {
+    if (bytes > EVENT_TAIL_BYTES - state.tailBytes) return;
+    let event;
+    try { event = JSON.parse(text); }
+    catch { return; }
+    const itemType = event?.item?.type;
+    if (!CRITICAL_EVENT_TYPES.has(event?.type) && itemType !== "agent_message" && itemType !== "assistant_message") return;
+    fs.appendFileSync(filePath, text, "utf8");
+    state.bytes += bytes;
+    state.tailBytes += bytes;
+  }
+
+  private getLogState(filePath: string, file: LogFile): LogState {
     const cached = this.logStates.get(filePath);
     if (cached) return cached;
-    const state: LogState = { bytes: 0, truncated: false, endsWithNewline: true };
+    const state: LogState = { bytes: 0, truncated: false, endsWithNewline: true, tailBytes: 0 };
     try {
       const fd = fs.openSync(filePath, "r");
       try {
         state.bytes = fs.fstatSync(fd).size;
-        const tail = Buffer.alloc(Math.min(state.bytes, Buffer.byteLength(marker)));
-        const read = fs.readSync(fd, tail, 0, tail.length, state.bytes - tail.length);
-        state.truncated = tail.subarray(0, read).toString("utf8").endsWith(marker);
-        if (state.bytes > 0) state.endsWithNewline = tail[read - 1] === 10;
+        const length = Math.min(state.bytes, (file === "events.jsonl" ? EVENT_TAIL_BYTES : 0) + 128);
+        const tail = readFileRange(fd, state.bytes - length, length);
+        const raw = tail.toString("utf8");
+        const marker = file === "events.jsonl"
+          ? /(?:^|\n)\{"type":"warning","message":"\.\.\.\(log truncated at \d+ bytes\)"\}\n/.exec(raw)
+          : /\.\.\.\(log truncated at \d+ bytes\)\n$/.exec(raw);
+        state.truncated = marker !== null;
+        if (marker) state.tailBytes = Buffer.byteLength(raw.slice(marker.index + marker[0].length));
+        if (tail.length) state.endsWithNewline = tail[tail.length - 1] === 10;
       } finally {
         fs.closeSync(fd);
       }
@@ -444,9 +543,11 @@ export class RunStore {
         metas.push(meta);
       }
     }
-    metas.sort((a, b) => b.created_at.localeCompare(a.created_at) ||
-      (b.timeline_sequence ?? 0) - (a.timeline_sequence ?? 0) ||
-      b.job_id.localeCompare(a.job_id));
+    metas.sort((a, b) => {
+      const aSeq = a.timeline_sequence, bSeq = b.timeline_sequence;
+      const sequence = Number.isFinite(aSeq) && Number.isFinite(bSeq) ? bSeq! - aSeq! : 0;
+      return sequence || b.created_at.localeCompare(a.created_at) || b.job_id.localeCompare(a.job_id);
+    });
     const offset = Math.max(0, query.offset ?? 0);
     return metas.slice(offset, offset + Math.max(0, query.limit ?? 20));
   }
@@ -454,13 +555,18 @@ export class RunStore {
   readArtifact(
     jobId: string,
     section: Exclude<InspectSection, "diff" | "failed_commands">,
-    options: { tailLines?: number; maxChars?: number } = {},
+    options: { tailLines?: number; maxChars?: number; offset?: number } = {},
   ): {
     file_path: string;
     content: string;
     truncated: boolean;
+    total_chars: number;
+    offset: number;
+    returned_chars: number;
+    next_offset?: number;
+    partial_json?: boolean;
   } {
-    const maxChars = options.maxChars ?? DEFAULT_INSPECT_MAX_CHARS;
+    const maxChars = Math.max(0, Math.floor(options.maxChars ?? DEFAULT_INSPECT_MAX_CHARS));
     const fileMap: Record<Exclude<InspectSection, "diff" | "failed_commands">, string> = {
       summary: this.artifactPath(jobId, "summary.json"),
       last_message: this.artifactPath(jobId, "last-message.md"),
@@ -477,29 +583,46 @@ export class RunStore {
         file_path: filePath,
         content: `(artifact "${section}" does not exist yet for job ${jobId})`,
         truncated: false,
+        total_chars: 0,
+        offset: 0,
+        returned_chars: 0,
       };
     }
 
     let raw: string;
     let bytesTruncated = false;
-    if (section === "events" || section === "stderr") {
+    let eventPrefix: string | undefined;
+    const tailRead = section === "events" || section === "stderr";
+    if (tailRead) {
       const fd = fs.openSync(filePath, "r");
       try {
         const size = fs.fstatSync(fd).size;
         const readBytes = Math.max(maxChars * 4, 65536);
-        const offset = Math.max(0, size - readBytes);
-        const buffer = Buffer.alloc(Math.min(size, readBytes));
-        let read = 0;
-        while (read < buffer.length) {
-          const n = fs.readSync(fd, buffer, read, buffer.length - read, offset + read);
-          if (n === 0) break;
-          read += n;
-        }
-        let tail = buffer.subarray(0, read);
-        if (offset > 0) {
+        const byteOffset = Math.max(0, size - readBytes);
+        let tail = readFileRange(fd, byteOffset, Math.min(size, readBytes));
+        if (byteOffset > 0) {
           bytesTruncated = true;
           const newline = tail.indexOf(10);
-          tail = newline === -1 ? tail.subarray(tail.length) : tail.subarray(newline + 1);
+          if (newline >= 0 && newline < tail.length - 1) {
+            tail = tail.subarray(newline + 1);
+          } else {
+            let start = 0;
+            while (start < tail.length && (tail[start] & 0xc0) === 0x80) start++;
+            tail = tail.subarray(start);
+            if (section === "events") {
+              let lineStart = byteOffset;
+              while (lineStart > 0) {
+                const length = Math.min(lineStart, 65536);
+                lineStart -= length;
+                const previous = readFileRange(fd, lineStart, length).lastIndexOf(10);
+                if (previous < 0) continue;
+                lineStart += previous + 1;
+                break;
+              }
+              const prefix = readFileRange(fd, lineStart, Math.min(size - lineStart, Math.max(0, maxChars) * 4));
+              eventPrefix = new StringDecoder("utf8").write(prefix).split("\n", 1)[0];
+            }
+          }
         }
         raw = tail.toString("utf8");
       } finally {
@@ -507,8 +630,13 @@ export class RunStore {
       }
     } else {
       raw = fs.readFileSync(filePath, "utf8");
+      if (!(options.tailLines && options.tailLines > 0)) {
+        const page = paginateText(raw, maxChars, options.offset);
+        return { file_path: filePath, ...page,
+          ...(section === "summary" && (page.truncated || page.offset > 0) ? { partial_json: true } : {}) };
+      }
     }
-    let linesTruncated = false;
+    const totalChars = raw.length;
 
     if (options.tailLines && options.tailLines > 0) {
       const lines = raw.split("\n");
@@ -516,24 +644,36 @@ export class RunStore {
       if (trailingNewline) lines.pop();
       if (lines.length > options.tailLines) {
         raw = lines.slice(-options.tailLines).join("\n") + (trailingNewline ? "\n" : "");
-        linesTruncated = true;
       }
     }
 
     const bounded =
-      section === "events" || section === "stderr"
+      tailRead
         ? truncateTail(raw, maxChars)
         : truncateHead(raw, maxChars);
-    if (section === "events" && bounded.truncated) {
-      // Character clipping must not reintroduce a partial JSON event.
+    let offset = tailRead ? Math.max(0, totalChars - bounded.content.length) : 0;
+    if (section === "events" && (bounded.truncated || eventPrefix !== undefined)) {
       const newline = raw.indexOf("\n", Math.max(0, raw.length - maxChars - 1));
       bounded.content = newline === -1 ? "" : raw.slice(newline + 1);
+      offset = totalChars - bounded.content.length;
+      if (!bounded.content || eventPrefix !== undefined) {
+        const lastEnd = raw.endsWith("\n") ? raw.length - 1 : raw.length;
+        const lastLine = eventPrefix ?? raw.slice(raw.lastIndexOf("\n", lastEnd - 1) + 1, lastEnd);
+        const notice = safeSliceHead("...(event line truncated)", maxChars);
+        bounded.content = safeSliceHead(lastLine, maxChars - notice.length) + notice;
+        offset = 0;
+      }
     }
 
+    const truncated = bytesTruncated || raw.length < totalChars || bounded.truncated;
     return {
       file_path: filePath,
       content: bounded.content,
-      truncated: bytesTruncated || linesTruncated || bounded.truncated,
+      truncated,
+      total_chars: totalChars,
+      offset,
+      returned_chars: bounded.content.length,
+      ...(section === "summary" && truncated ? { partial_json: true } : {}),
     };
   }
 }

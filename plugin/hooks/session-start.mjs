@@ -41,6 +41,16 @@ function readJson(file) {
   catch { return undefined; }
 }
 
+function hasLiveHeartbeat(waitDir, record) {
+  const file = record?.heartbeat_file;
+  if (record?.status !== "running" || typeof file !== "string" || !/^supervisor-\d+\.hb$/.test(file)) return false;
+  const ttl = record.heartbeat_ttl_ms;
+  try {
+    const stat = fs.statSync(path.join(waitDir, file));
+    return stat.isFile() && Date.now() - stat.mtimeMs <= (Number.isFinite(ttl) && ttl > 0 ? ttl : 60000);
+  } catch { return false; }
+}
+
 function conversationJob(runs, jobId, conversationId) {
   if (typeof jobId !== "string" || !jobId || path.basename(jobId) !== jobId || jobId === "." || jobId === "..") return;
   const meta = readJson(path.join(runs, jobId, "meta.json"));
@@ -82,13 +92,18 @@ function restoreNotice() {
     if (meta?.status === "running") {
       const waitDir = expand(readEnv("COMMANDCODEX_WAIT_DIR", mcpEnv) || defaultWaitDir());
       const waitScript = path.join(waitDir, "wait.mjs");
-      const waitRecord = path.join(waitDir, "jobs", `${jobId}.json`);
+      const waitRecord = readJson(path.join(waitDir, "jobs", `${jobId}.json`));
+      const lastReply = path.join(runs, jobId, "last-message.md");
       const act = typeof meta.current_activity === "string" && meta.current_activity.trim()
         ? ` (${meta.current_activity.replace(/\s+/g, " ").trim().slice(0, 120)})` : "";
       extraLines.push(`Active job phase: ${meta.phase || "running"}${act}`);
-      extraLines.push(fs.existsSync(waitScript) && fs.existsSync(waitRecord)
-        ? `Resume waiting with await_command: ${quote(process.execPath)} ${quote(waitScript)} ${quote(jobId)}`
-        : `Resume waiting with: worker_wait(job_id=${JSON.stringify(jobId)})`);
+      if (["completed", "failed", "timed_out", "cancelled"].includes(waitRecord?.status) && fs.existsSync(lastReply)) {
+        extraLines.push(`Last reply file: ${lastReply}`);
+      } else if (fs.existsSync(waitScript) && hasLiveHeartbeat(waitDir, waitRecord)) {
+        extraLines.push(`Resume waiting with await_command: ${quote(process.execPath)} ${quote(waitScript)} ${quote(jobId)}`);
+      } else {
+        extraLines.push(`Resume waiting with: worker_wait(job_id=${JSON.stringify(jobId)})`);
+      }
     } else if (meta) {
       const lastReply = path.join(runs, jobId, "last-message.md");
       if (fs.existsSync(lastReply)) extraLines.push(`Last reply file: ${lastReply}`);

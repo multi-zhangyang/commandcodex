@@ -144,8 +144,12 @@ function makeLockHandle(file: string, owner: Owner): FileLock {
       Object.assign(owner, update);
     },
     release() {
-      if (readLockOwner(file)?.token === owner.token) {
-        unlinkIfPresent(file);
+      const current = readLockOwner(file);
+      if (current?.token !== owner.token) return;
+      if (current.pid === process.pid) unlinkIfPresent(file);
+      else {
+        const stat = fs.statSync(file, { throwIfNoEntry: false });
+        if (stat) moveLock(file, stat, owner.token, makeOwner());
       }
     },
   };
@@ -167,6 +171,49 @@ function unlinkIfPresent(file: string): void {
   catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
 }
 
+function makeOwner(): Owner {
+  return { pid: process.pid, pid_identity: readProcessIdentity(process.pid), token: crypto.randomUUID() };
+}
+
+function lockMovePending(file: string): boolean {
+  const dir = path.dirname(file);
+  const prefix = `${path.basename(file)}.stale.`;
+  return fs.readdirSync(dir).some((name) => {
+    if (!name.startsWith(prefix) || !name.endsWith(".moving")) return false;
+    const owner = readLockOwner(path.join(dir, name));
+    return owner !== undefined && isProcessAlive(owner.pid, owner.pid_identity);
+  });
+}
+
+function moveLock(file: string, stat: fs.Stats, token: string | undefined, owner: Owner): boolean {
+  const tombstone = `${file}.stale.${owner.token}`;
+  const moving = `${tombstone}.moving`;
+  writeLockOwner(moving, owner);
+  try {
+    const current = fs.statSync(file, { throwIfNoEntry: false });
+    if (current?.ino !== stat.ino || current.dev !== stat.dev || readLockOwner(file)?.token !== token) return false;
+    try { fs.renameSync(file, tombstone); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return false;
+      throw err;
+    }
+    const moved = fs.statSync(tombstone);
+    if (moved.ino === stat.ino && moved.dev === stat.dev && readLockOwner(tombstone)?.token === token) {
+      unlinkIfPresent(tombstone);
+      return true;
+    }
+    try {
+      fs.linkSync(tombstone, file);
+      unlinkIfPresent(tombstone);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+    return false;
+  } finally {
+    unlinkIfPresent(moving);
+  }
+}
+
 function tryCreateLock(file: string, owner: Owner): boolean {
   let fd: number;
   try { fd = fs.openSync(file, "wx", 0o600); }
@@ -176,16 +223,20 @@ function tryCreateLock(file: string, owner: Owner): boolean {
   }
   try { fs.writeFileSync(fd, JSON.stringify(owner)); }
   finally { fs.closeSync(fd); }
-  return true;
+  if (lockMovePending(file)) {
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
+    if (stat) moveLock(file, stat, owner.token, makeOwner());
+    return false;
+  }
+  return readLockOwner(file)?.token === owner.token;
 }
 
-function isStaleLock(file: string, owner: Owner | undefined): boolean {
+function isStaleLock(stat: fs.Stats, owner: Owner | undefined): boolean {
   if (owner) {
     return Number.isSafeInteger(owner.pid) && !isProcessAlive(owner.pid, owner.pid_identity) &&
       !isProcessAlive(owner.worker_pid, owner.worker_identity) && !isProcessGroupAlive(owner.worker_pid, owner.worker_identity);
   }
-  const stat = fs.statSync(file, { throwIfNoEntry: false });
-  return !stat || Date.now() - stat.mtimeMs > 30_000;
+  return Date.now() - stat.mtimeMs > 30_000;
 }
 
 function tryAcquireReclaimGuard(file: string, owner: Owner): boolean {
@@ -196,27 +247,24 @@ function tryAcquireReclaimGuard(file: string, owner: Owner): boolean {
   if (previous && Number.isSafeInteger(previous.pid) && previous.pid > 0) {
     if (isProcessAlive(previous.pid, previous.pid_identity)) return false;
   } else if (Date.now() - stat.mtimeMs <= 5000) return false;
-  const current = fs.statSync(file, { throwIfNoEntry: false });
-  if (current?.ino === stat.ino && current.dev === stat.dev && readLockOwner(file)?.token === previous?.token) unlinkIfPresent(file);
-  return tryCreateLock(file, owner);
+  return !lockMovePending(file) && moveLock(file, stat, previous?.token, owner) && tryCreateLock(file, owner);
 }
 
 /** An exclusive, cross-process lease; live detached workers retain ownership after a crash. */
 export function acquireFileLock(file: string, timeoutMs = 5000): FileLock {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const owner: Owner = { pid: process.pid, pid_identity: readProcessIdentity(process.pid), token: crypto.randomUUID() };
   const deadline = Date.now() + timeoutMs;
   const reclaimFile = `${file}.reclaim`;
   for (;;) {
+    const owner = makeOwner();
     if (tryCreateLock(file, owner)) return makeLockHandle(file, owner);
+    const stat = fs.statSync(file, { throwIfNoEntry: false });
     const previous = readLockOwner(file);
-    if (isStaleLock(file, previous) && tryAcquireReclaimGuard(reclaimFile, owner)) {
+    if (!stat && tryCreateLock(file, owner)) return makeLockHandle(file, owner);
+    if (stat && isStaleLock(stat, previous) && tryAcquireReclaimGuard(reclaimFile, owner)) {
       try {
-        const current = readLockOwner(file);
-        if (current?.token === previous?.token && isStaleLock(file, current) && readLockOwner(reclaimFile)?.token === owner.token) {
-          unlinkIfPresent(file);
-          if (tryCreateLock(file, owner)) return makeLockHandle(file, owner);
-        }
+        if (readLockOwner(reclaimFile)?.token === owner.token &&
+            moveLock(file, stat, previous?.token, owner) && tryCreateLock(file, owner)) return makeLockHandle(file, owner);
       } finally {
         if (readLockOwner(reclaimFile)?.token === owner.token) unlinkIfPresent(reclaimFile);
       }

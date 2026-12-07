@@ -72,7 +72,7 @@ test("PreToolUse hook injects conversation_id into commandcodex call_mcp_tool ca
   assert.deepEqual(matching, { decision: "allow" });
 });
 
-test("PreToolUse hook leaves unrelated MCP servers, inspect calls, and malformed stdin untouched", () => {
+test("PreToolUse hook leaves unrelated MCP servers and malformed stdin untouched", () => {
   const unrelated = runHook(
     JSON.stringify({
       conversationId: "conv-abc-123",

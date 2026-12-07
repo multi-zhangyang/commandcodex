@@ -84,7 +84,8 @@ test("watch waits before the first job, follows sends and reviews, survives watc
   assert.match(text, /Watching job review/);
   assert.match(text, /first reply/);
   assert.match(text, /review reply/);
-  assert.match(text, /idle 35s.*quiet command or possible stall/);
+  assert.match(text, /idle 35s/);
+  assert.doesNotMatch(text, /possible stall/);
   assert.doesNotMatch(text, /Watching job unrelated/);
   assert.ok(text.indexOf("Watching job send") < text.indexOf("Watching job review"));
 });

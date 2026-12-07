@@ -180,7 +180,7 @@ test("bridge activity writes are throttled, phase changes are immediate, busy er
   await f.finish(job);
 });
 
-test("failed_commands inspects last ten nonzero command results with bounded output via MCP", async (t) => {
+test("failed_commands inspects recent nonzero command results with bounded output via MCP", async (t) => {
   const f = fixture(t);
   const job = await f.manager.send({ cwd: f.cwd, message: "commands" });
   for (let i = 0; i < 14; i++) f.emit({ type: "item.completed", item: { id: `${i}`, type: "command_execution", command: `cmd-${i}`, exit_code: 1, aggregated_output: "x".repeat(2000) + `tail-${i}` } });
@@ -190,13 +190,15 @@ test("failed_commands inspects last ten nonzero command results with bounded out
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(ct), server.connect(st)]);
   t.after(async () => { await client.close(); await server.close(); });
-  const response = await client.callTool({ name: "worker_inspect", arguments: { job_id: job.job_id, section: "failed_commands", max_chars: 20000 } });
+  const response = await client.callTool({ name: "worker_inspect", arguments: { job_id: job.job_id, section: "failed_commands", max_chars: 40000 } });
   assert.notEqual(response.isError, true);
   const data = JSON.parse((response.content as { text: string }[])[0].text);
-  assert.equal(data.count, 10); assert.equal(data.commands[0].command, "cmd-4");
-  assert.equal(data.commands[9].command, "cmd-13");
-  assert.equal(data.commands[9].output_tail.length, 1500); assert.ok(data.commands[9].output_tail.endsWith("tail-13"));
+  assert.equal(data.count, 14); assert.equal(data.commands[0].command, "cmd-0");
+  assert.equal(data.commands[13].command, "cmd-13");
+  assert.equal(data.commands[13].output_tail.length, 2007); assert.ok(data.commands[13].output_tail.endsWith("tail-13"));
   assert.equal(data.content, undefined); assert.equal(data.truncated, false);
+  const capped = await f.manager.inspect(job.job_id, "failed_commands", { maxChars: 20000 });
+  assert.ok(JSON.stringify(capped.commands).length <= 20000); assert.equal(capped.truncated, true);
   const bounded = await f.manager.inspect(job.job_id, "failed_commands", { maxChars: 500 });
   assert.ok(JSON.stringify(bounded.commands).length <= 500); assert.equal(bounded.truncated, true);
   await f.finish(job);
@@ -253,12 +255,12 @@ test("doctor reports wait directory and installed plugin versions without requir
   const f = fixture(t);
   t.mock.method(os, "homedir", () => f.dir);
   const plugin = path.join(f.dir, ".gemini", "config", "plugins", "commandcodex"); fs.mkdirSync(plugin, { recursive: true });
-  fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"1.2.5"}'); fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
+  fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"2.0.0"}'); fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
   let report: Record<string, unknown> = {};
   t.mock.method(console, "log", (line: string) => { report = JSON.parse(line); });
   assert.equal(await runDoctor(f.config, f.registry), 0);
   assert.equal(report.wait_dir, f.config.waitDir); assert.equal(report.wait_dir_writable, true);
-  assert.equal(report.repo_version, "1.2.5"); assert.equal(report.plugin_version_match, true);
+  assert.equal(report.repo_version, "2.0.0"); assert.equal(report.plugin_version_match, true);
   assert.equal(report.plugin_installed, true); assert.equal(report.hooks_file_exists, true); assert.equal(typeof report.agy_ok, "boolean");
   fs.writeFileSync(path.join(plugin, "plugin.json"), '{"version":"old"}');
   const blocked = path.join(f.dir, "blocked"); fs.writeFileSync(blocked, "file");

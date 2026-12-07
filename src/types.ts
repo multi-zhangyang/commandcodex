@@ -3,7 +3,8 @@ export type BindingOrigin = "conversation" | "cwd";
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export type BriefDetail = "compact" | "full";
 export type OnFailurePolicy = "report" | "diagnose_and_fix";
-export type JobPhase = "preparing" | "thinking" | "editing" | "testing" | "executing" | "reconnecting" | "responding" | "finalizing";
+export type JobPhase = "preparing" | "thinking" | "editing" | "testing" | "verifying" | "executing" | "reconnecting" | "responding" | "finalizing";
+export type TurnUsageUnavailableReason = "previous_turn_missing_usage" | "no_usage_baseline" | "session_changed" | "usage_baseline_mismatch";
 
 export interface TurnContract {
   acceptance_criteria?: string[];
@@ -70,6 +71,10 @@ export interface TurnEvidence {
   review_result?: ReviewResult;
   has_turn_diff?: boolean;
   has_reasoning?: boolean;
+  reasoning_truncated?: boolean;
+  turn_usage_unavailable_reason?: TurnUsageUnavailableReason;
+  usage_delta_since_last_recorded?: TokenUsage;
+  usage_delta_since_job_id?: string;
   warnings?: string[];
 }
 
@@ -161,6 +166,7 @@ export interface SessionBinding {
   last_permission_mode?: PermissionMode;
   last_network_access?: boolean;
   last_git_fingerprint?: string;
+  last_git_head?: string;
   last_git_files?: string[];
   created_at: string;
   updated_at: string;
@@ -263,6 +269,9 @@ export interface HistoryRow {
   usage?: TokenUsage;
   turn_usage?: TokenUsage;
   session_usage?: TokenUsage;
+  turn_usage_unavailable_reason?: TurnUsageUnavailableReason;
+  usage_delta_since_last_recorded?: TokenUsage;
+  usage_delta_since_job_id?: string;
   review_verdict?: ReviewVerdict;
   has_turn_diff?: boolean;
   has_reasoning?: boolean;
@@ -290,13 +299,14 @@ export interface DriverExitResult {
   exitCode: number | null;
   signal: string | null;
   error?: string;
+  pipeDrainTimedOut?: boolean;
 }
 
 export interface DriverCallbacks {
   onActivity?: () => void;
   onSpawned?: (pid: number | undefined) => void;
   onLineTruncated?: () => void;
-  onStdoutLine: (line: string) => void;
+  onStdoutLine: (line: string, truncated?: boolean) => void;
   onStderrChunk: (chunk: string) => void;
   onExit: (result: DriverExitResult) => void;
 }

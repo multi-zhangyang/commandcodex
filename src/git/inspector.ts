@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
+import { DEFAULT_INSPECT_MAX_CHARS, paginateText, safeSliceHead, safeSliceTail } from "../store/run-store.js";
 import type { GitEvidence, ReviewScope } from "../types.js";
 
 const execFileAsync = promisify(execFile);
@@ -338,22 +339,35 @@ export async function collectTurnDiffStat(
   }
   const content = parts.join("\n");
   if (content.length <= maxChars) return content;
-  const notice = "\n...(truncated)".slice(0, Math.max(0, maxChars));
-  const head = content.slice(0, Math.max(0, maxChars - notice.length));
-  return head.slice(0, head.lastIndexOf("\n") >= 0 ? head.lastIndexOf("\n") : head.length) + notice;
+  const notice = safeSliceHead("\n...(truncated)", maxChars);
+  const head = safeSliceHead(content, maxChars - notice.length);
+  const boundary = head.lastIndexOf("\n");
+  return (boundary < 0 ? head : safeSliceHead(head, boundary)) + notice;
 }
 
 /** The live diff is distinct from persisted historical turn_changed_files. */
-export async function collectFullDiff(cwd: string, maxChars = 20_000) {
+export async function collectFullDiff(cwd: string, maxChars = DEFAULT_INSPECT_MAX_CHARS, offset = 0) {
   const { root, error } = await probe(cwd);
-  if (!root) return { content: error ?? "(not a git repository)", truncated: false, error };
+  if (!root) return { ...paginateText(error ? "[git error] " + error : "(not a git repository)", maxChars, offset, true), error };
   const head = await runGit(root, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   const diff = await runGit(root, head.ok ? ["diff", "HEAD", "--"] : ["diff", "--cached", "--"]);
   const status = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
-  const failures = [diff.error, status.error].filter(Boolean).join("; ") || undefined;
-  const header = status.ok ? parseStatusFiles(status.stdout).map((file) => JSON.stringify(file)).join("\n") : "";
-  const content = `${header ? `# live workspace changed files\n${header}\n\n` : ""}${diff.stdout.trim() || "(no tracked diff)"}${failures ? `\n[git error] ${failures}` : ""}`;
-  return { content: content.slice(0, maxChars), truncated: content.length > maxChars, error: failures };
+  const failures = [!head.ok && head.stderr.trim() ? head.error : undefined, diff.error, status.error].filter(Boolean).join("; ") || undefined;
+  const files = status.ok ? parseStatusFiles(status.stdout) : [];
+  const sections: string[] = [];
+  if (files.length) {
+    const header = ["# live workspace changed files", ...files.slice(0, 50).map((file) => JSON.stringify(file))];
+    if (files.length > 50) header.push(`... (+${files.length - 50} more files)`);
+    sections.push(header.join("\n"));
+  }
+  if (failures) sections.push("[git error] " + failures);
+  sections.push(diff.stdout || "(no tracked diff)");
+  return { ...paginateText(sections.join("\n\n"), maxChars, offset, true), error: failures };
+}
+
+export async function collectCommittedDiffFiles(cwd: string, fromSha: string, toSha: string, limit = 20): Promise<string[]> {
+  const diff = await runGit(cwd, ["diff", "--name-only", "-z", "--end-of-options", `${fromSha}..${toSha}`, "--"]);
+  return diff.ok ? diff.stdout.split("\0").filter(Boolean).slice(0, Math.max(0, limit)) : [];
 }
 
 export interface GitFingerprint { fingerprint: string; files: string[]; head?: string }
@@ -413,8 +427,10 @@ export async function captureTurnBaseline(cwd: string): Promise<string | undefin
 }
 
 function relativePath(value: string): string | undefined {
-  const normalized = path.posix.normalize(value.replaceAll("\\", "/").replace(/^\.\//, ""));
-  if (path.posix.isAbsolute(normalized) || /^[A-Za-z]:/.test(normalized) || normalized === ".." || normalized.startsWith("../")) return undefined;
+  const windows = process.platform === "win32";
+  const normalized = path.posix.normalize(windows ? value.replaceAll("\\", "/") : value);
+  if (path.posix.isAbsolute(normalized) || (windows && /^[A-Za-z]:/.test(normalized)) ||
+      normalized === ".." || normalized.startsWith("../")) return undefined;
   return normalized.replace(/\/$/, "") || ".";
 }
 
@@ -435,12 +451,44 @@ export function findUnexpectedChangedFiles(files: string[], allowedPaths?: strin
 const PATCH_NOTICE = "\n...(turn diff truncated; inspect the workspace for omitted content)\n";
 
 function limitPatch(content: Buffer, maxBytes: number, truncated: boolean): string {
-  if (!truncated && content.length <= maxBytes) return content.toString("utf8");
+  const text = content.toString("utf8");
+  if (!truncated && Buffer.byteLength(text) <= maxBytes) return text;
   const notice = [PATCH_NOTICE, "\n...(truncated)\n", "truncated"].find((text) => Buffer.byteLength(text) <= maxBytes) ?? "!";
-  const available = Math.max(0, maxBytes - Buffer.byteLength(notice));
-  const prefix = new StringDecoder("utf8").write(content.subarray(0, available));
-  const newline = prefix.lastIndexOf("\n");
-  return (newline < 0 ? "" : prefix.slice(0, newline + 1)) + notice;
+  const available = maxBytes - Buffer.byteLength(notice);
+  const prefix = new StringDecoder("utf8").write(Buffer.from(text).subarray(0, available));
+  const end = prefix.lastIndexOf("\n") + 1;
+  let complete = 0;
+  let inFile = false;
+  let hasHunks = false;
+  let oldLines = 0, newLines = 0;
+  for (let start = 0; start < end;) {
+    const next = prefix.indexOf("\n", start) + 1;
+    const line = prefix.slice(start, next - 1);
+    if (line.startsWith("diff --git ")) {
+      if (inFile && !hasHunks) complete = start;
+      inFile = true;
+      hasHunks = false;
+      oldLines = newLines = 0;
+    } else if (!inFile) {
+      complete = next;
+    } else {
+      const hunk = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
+      if (hunk) {
+        hasHunks = true;
+        oldLines = Number(hunk[1] ?? 1);
+        newLines = Number(hunk[2] ?? 1);
+      } else if (oldLines || newLines) {
+        if (line[0] === " " || line[0] === "-") oldLines--;
+        if (line[0] === " " || line[0] === "+") newLines--;
+        if (!oldLines && !newLines) complete = next;
+      } else if (complete === start && line.startsWith("\\ No newline at end of file")) {
+        complete = next;
+      }
+    }
+    start = next;
+  }
+  if (inFile && !hasHunks && prefix.startsWith("diff --git ", end)) complete = end;
+  return safeSliceHead(prefix, complete) + notice;
 }
 
 function runGitDiffStream(
@@ -472,7 +520,7 @@ function runGitDiffStream(
       }
     });
     child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-2000); });
+    child.stderr.on("data", (chunk: string) => { stderr = safeSliceTail(stderr + chunk, 2000); });
     child.once("error", (err) => { clearTimeout(timer); reject(err); });
     child.once("close", (code) => {
       clearTimeout(timer);
@@ -490,7 +538,7 @@ export async function collectTurnPatch(
   cwd: string,
   baselineRef: string | undefined,
   turnChangedFiles: string[],
-  maxBytes = 512 * 1024,
+  maxBytes = 2 * 1024 * 1024,
   beforeUntracked: Record<string, string> = {},
 ): Promise<string> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error("maxBytes must be a positive safe integer");
@@ -524,7 +572,7 @@ export async function collectTurnPatch(
     if (trackedSet.size > 0) {
       const res = await runGitDiffStream(
         root,
-        ["diff", "--binary", "--no-ext-diff", "--no-textconv", refSha, "--", ...[...trackedSet].sort().map((file) => `:(literal)${file}`)],
+        ["diff", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", refSha, "--", ...[...trackedSet].sort().map((file) => `:(literal)${file}`)],
         remaining,
       );
       if (res.content.length > 0) {
@@ -554,7 +602,7 @@ export async function collectTurnPatch(
     if (!stat || (!stat.isFile() && !stat.isSymbolicLink())) continue;
     const res = await runGitDiffStream(
       root,
-      ["diff", "--no-index", "--binary", "--no-ext-diff", "--no-textconv", "--", "/dev/null", file],
+      ["diff", "--no-index", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", "--", "/dev/null", file],
       remaining,
       new Set([0, 1]),
     );

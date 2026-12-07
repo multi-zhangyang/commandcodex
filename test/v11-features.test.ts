@@ -679,7 +679,7 @@ test("live watch recomputes session totals from cached history and the current c
   assert.ok(output.includes("Turn cache: 80.0%"));
 });
 
-test("resumed launch persists the session predecessor before start and orphan recovery rejects stale usage", async (t) => {
+test("resumed launch persists the session predecessor after start and orphan recovery rejects stale usage", async (t) => {
   const f = fixture(t, true, "cumulative");
   const first = await f.manager.send({ cwd: f.cwd, message: "first" });
   f.emit(first, { type: "thread.started", thread_id: "paired" });
@@ -688,7 +688,7 @@ test("resumed launch persists the session predecessor before start and orphan re
   const conversation = first.conversation_id!, driver = f.registry.get("codex");
   const start = driver.start.bind(driver);
   t.mock.method(driver, "start", (request: WorkerRunRequest, callbacks: DriverCallbacks) => {
-    if (request.resume) assert.equal(f.bindings.get(conversation)?.last_session_turn_job_id, request.jobId);
+    if (request.resume) assert.notEqual(f.bindings.get(conversation)?.last_session_turn_job_id, request.jobId);
     return start(request, callbacks);
   });
   const interrupted = await f.manager.send({ cwd: f.cwd, message: "interrupted resume" });

@@ -14,11 +14,11 @@
   </p>
 
   <p>
-    <a href="https://github.com/multi-zhangyang/commandcodex/releases/tag/v1.2.5">
-      <img src="https://img.shields.io/badge/release-v1.2.5-0EA5E9?style=flat-square&logo=github" alt="Release v1.2.5" />
+    <a href="https://github.com/multi-zhangyang/commandcodex/releases/tag/v2.0.0">
+      <img src="https://img.shields.io/badge/release-v2.0.0-0EA5E9?style=flat-square&logo=github" alt="Release v2.0.0" />
     </a>
     <img src="https://img.shields.io/badge/node-%3E%3D22-22C55E?style=flat-square&logo=node.js&logoColor=white" alt="Node >= 22" />
-    <img src="https://img.shields.io/badge/tests-253%20passing-10B981?style=flat-square" alt="253 tests passing" />
+    <img src="https://img.shields.io/badge/tests-295%20passing-10B981?style=flat-square" alt="295 tests passing" />
     <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20WSL-64748B?style=flat-square" alt="Linux | macOS | WSL" />
     <a href="./LICENSE">
       <img src="https://img.shields.io/badge/license-MIT-F59E0B?style=flat-square" alt="MIT License" />
@@ -45,7 +45,7 @@
 
 ## ⚡ 一键让 Agent 自动安装（推荐）
 
-> **零手工折腾**：直接把下面任意一段 Prompt 复制发给你本机的 **Antigravity CLI (`agy`)**，它会自己检查前置环境、拉取仓库、构建并跑通全部 253 项测试、严格校验并安装插件与 CLI 软链，最后运行 `commandcodex doctor` 给你出体检报告。
+> **零手工折腾**：直接把下面任意一段 Prompt 复制发给你本机的 **Antigravity CLI (`agy`)**，它会自己检查前置环境、拉取仓库、构建并跑通全部 295 项测试、严格校验并安装插件与 CLI 软链，最后运行 `commandcodex doctor` 给你出体检报告。
 
 ### 中文版 Prompt（复制直接发给 `agy`）
 
@@ -107,8 +107,8 @@ commandcodex install --skip-validate             # 跳过 agy plugin validate --
 | 痛点维度 | 裸调子 CLI / 多代理蜂群常见翻车 | `commandcodex` 1:1 持久结对方案 |
 | :--- | :--- | :--- |
 | **会话连续性与成本** | 每次重新拉起子进程，反复全仓重读，上下文断裂且 token 爆炸 | **1:1 会话绑定**：一条 AGY 对话持久绑定同一 `session_id`（`agy -c` / `-r` 自动恢复），实测 **97%–99% 缓存命中** |
-| **主控上下文隔离** | 把子代理满屏思维链、构建日志和脏文件列表倒进主控对话 | **黑盒思考 + 精简返回**：`reasoning` 只落盘不进主控；默认 `detail: "compact"` + **4800 字符段落/表格边界截断** + 全文落盘路径直出 |
-| **长任务等待与抗重启** | 轮询空转烧 token；宿主一重启，跑了 20 分钟的子任务直接断掉 | **零轮询唤醒 + 独立保活**：`/tmp` 跨 PID namespace `wait.mjs` 后台唤醒（60s `[hb]` 附 `idle Xs`）；**per-job `_runner` 独立进程**跨宿主/MCP 重启存活 |
+| **主控上下文隔离** | 把子代理满屏思维链、构建日志和脏文件列表倒进主控对话 | **黑盒思考 + 块安全截断**：`reasoning` 只落盘不进主控；默认 `detail: "compact"` + **6000 字符 Markdown 块安全截断** + `worker_inspect(offset=...)` 无限分页续读 |
+| **长任务等待与抗重启** | 轮询空转烧 token；宿主一重启，跑了 20 分钟的子任务直接断掉 | **零轮询唤醒 + 阶段里程碑**：`/tmp` 跨 PID namespace `wait.mjs` 后台唤醒（`verifying` 里程碑、`files=N`、`same cmd Xm` / `repeated xN` / `timeout in Xm` 预警）；**per-job `_runner` 独立进程**跨宿主/MCP 重启存活 |
 | **反惰性与反偷懒治理** | 改一半停工问“是否继续”、遇错打太极、乱改范围外文件、套 `bwrap` 假构建 | **每轮硬契约 + 双层审计**：`acceptance_criteria` / `verify_commands` / `on_failure` 钉死闭环；原生 Git `allowed_paths` 审计 + `isolated_bwrap_run_detected` 后置告警 |
 | **前端视觉盲区** | 纯文本盲改 UI 导致叠层、裁切、深色主题残留白底 | **多模态看图施工**：`images` 直传 Codex `--image=`，配合前端多断点前置自检与 AGY Playwright 截屏终验 |
 | **配置尊重与抗变动** | 擅自降权限、降思考强度，或重度耦合 CLI 私有内部状态一升级就崩 | **极薄适配 + 全量继承**：只调用 `codex exec --json -` / `exec resume --json`；默认 `inherit` 零擅自降配 |
@@ -154,10 +154,11 @@ commandcodex install --skip-validate             # 跳过 agy plugin validate --
 
 ## 📊 真实全栈高压实战表现
 
-以下指标来自真实全栈机器人项目（TypeScript + React/Vite/Three.js + Python + ROS 2 + MuJoCo）的连续多轮实测记录：
+以下指标来自真实全栈项目（TypeScript / Next.js / React / Vite / Three.js / SQLite FTS5 / Python / 本地 ONNX GPU / ROS 2 / MuJoCo）的连续多轮实测记录：
 
 | 实战场景 | 连续轮次 | 累计输入 Tokens | 缓存命中率 | 越界文件数 | 交付结果 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
+| **24 轮 10 小时全栈记忆引擎 + 本地 GPU 消融马拉松**（108 文件，203 次改动，跨两天零失联） | 24 轮同一会话 | 321.41M | **97.10%**（312.09M） | **0** | **22 完成 / 2 硬超时无缝续接**（最长单轮 49m 07s，0 崩溃） |
 | **全栈 Stage 3 重构 + 仿真核心算法 + 二进制 3D 流式导出**（50 文件 `+3,681 / -734` 行） | 5 轮同一会话 | 37.20M | **97.64%**（36.32M） | **0** | **5/5 闭环交付**（最长单轮 37m 41s 异步唤醒零掉线） |
 | **长程物理仿真消融与算法迭代**（24 文件，50+ 轮真机物理仿真闭环） | 10 轮同一会话 | 119M | **99.2%**（118M） | **0** | 跨里程碑上下文无损衔接，流断自动重连恢复 |
 
@@ -182,7 +183,7 @@ flowchart TB
     JM --> Runner["Detached _runner 进程<br/>跨宿主重启保活 · 进程组清理"]
     Runner --> Driver["CodexExecDriver / GenericExecDriver<br/>codex exec [--json] / resume"]
     Runner --> Store["RunStore (~/.commandcodex/runs/)<br/>meta · events · reasoning · turn.patch · summary"]
-    Runner --> Bridge["WaitBridge (/tmp/commandcodex-&lt;uid&gt;/wait.mjs)<br/>跨沙箱文件心跳 · 60s [hb] (idle Xs) · 终态 JSON"]
+    Runner --> Bridge["WaitBridge (/tmp/commandcodex-&lt;uid&gt;/wait.mjs)<br/>跨沙箱文件心跳 · verifying/卡死预警 · 终态 JSON"]
     Bridge -.->|"后台完成通知 (零轮询)"| AGY
     Store -.->|"fs.watch 实时流"| Watch
 ```
@@ -209,11 +210,12 @@ run_command(
   CommandLine="node /tmp/commandcodex-1000/wait.mjs 20261205-114841-6fb2f7",
   WaitMsBeforeAsync=500, BypassSandbox=false
 )
-# stderr 每 60s 仅吐 1 行极简活性心跳，不污染 AGY 上下文：
+# stderr 每 60s 吐 1 行极简活性心跳，进入 verify_commands 时即时播报里程碑，不污染 AGY 上下文：
 #   [commandcodex] 90s phase=thinking thinking
 #   [hb] 150s thinking (idle 12s)
-#   [commandcodex] 215s phase=testing running: ./node_modules/.bin/vitest run ...
-# 完成后 stdout 一次性吐出终态 compact JSON，自动唤醒 AGY 验收！
+#   [commandcodex] 215s phase=verifying files=4 verifying (1/2): ./node_modules/.bin/vitest run ...
+#   [hb] 275s verifying verify=1/2 files=4 (idle 18s)
+# 完成后 stdout 一次性吐出终态 compact JSON（超 4 KB 自动紧凑输出防宿主截断），自动唤醒 AGY 验收！
 
 # 3. 按需做只读对抗式复核（复用同一会话省 token，或 fresh_session=true 冷盲审）
 worker_review(cwd="/repo/apps/web", mode="adversarial", base_ref="main", async=true)
@@ -221,7 +223,7 @@ worker_review(cwd="/repo/apps/web", mode="adversarial", base_ref="main", async=t
 
 > **分工最佳实践（已内置进 `cli-supervisor` Skill）**
 > - **甜点波次**：单轮聚焦 1–2 个强耦合子目标、4–8 个文件（约 5–15 分钟），避免把多个松耦合问题硬塞一轮。
-> - **AGY 自做阈值**：≤50 行、1–2 个文件的精准小修或真机联调微调，直接由 AGY 本地修改，不付多分钟推理前摇。
+> - **AGY 自做阈值**：≤50 行、1–2 个文件的精准小修（如漏 import、几行 CSS、真机联调微调）直接由 AGY 本地修改并提交，下一轮 `Workspace sync note` 自动把变动/已提交文件名同步给 Codex，不付多分钟推理前摇。
 > - **最终验收**：AGY 负责真实浏览器（Playwright + 目视）、真实回环 HTTP/E2E 与真实本地依赖探测，不轻信纯单测口头汇报。
 
 ---
@@ -236,13 +238,13 @@ worker_review(cwd="/repo/apps/web", mode="adversarial", base_ref="main", async=t
 | **`worker_status`** | 非阻塞查看即时状态、`phase`、`idle_seconds`、`reconnect_count`、`warnings` 与 `await_command`；省略 `job_id` 返回绑定摘要与精简历史列表 |
 | **`worker_cancel`** | 按进程组（PGID）优雅/强制终止运行中作业与独立 `_runner` 并释放锁 |
 | **`worker_session`** | `get` / `reset` / `bind` / `list` / `history` 管理 1:1 绑定；`get` 与 `history` 附带最近 5 轮成本与耗时趋势 |
-| **`worker_inspect`** | 按需定点读取磁盘产物：`summary`、`last_message`、`reasoning`、`turn_diff`、`events`、`stderr`、`prompt`、`diff`（实时工作区）、`failed_commands`（受 `max_chars` 约束的最近最多 10 条失败命令） |
+| **`worker_inspect`** | 按需定点分页读取磁盘产物（受 `conversation_id` 会话隔离保护）：`summary`、`last_message`、`reasoning`、`turn_diff`、`events`、`stderr`、`prompt`、`diff`（实时工作区）、`failed_commands`（最近最多 20 条失败命令 × 4000 字符尾）；支持 `offset` 无限分页与 `max_chars` 最高 `200000` |
 
 <details>
 <summary><strong>返回体细节、用量口径与 <code>wait.mjs</code> 退出码约定</strong></summary>
 
-- **精简返回体（`detail: "compact"`，默认）**：省略全仓无关脏文件列表、已完成作业命令明细等冗余元数据，**不压缩任何对话上下文**；需全量字段时传 `detail: "full"`。启动回包、终态 compact JSON 与 `history` 均透出生效 `model`；跨模型续聊提示归入 `warnings: ["model_mismatch_on_resume"]`，不污染 `errors` / `last_error`。`last_message` 默认上限 `4800` 字符并按段落/换行/Markdown 链接边界切分，被截断时优先提示 `worker_inspect(job_id, section='last_message', max_chars=50000)` 并附 `last_message_file` 绝对路径。
-- **诚实用量口径**：Codex 的 `session_usage` 为会话累计；`turn_usage` 仅在紧邻基线已知时计算本轮增量，超时缺 usage 或手工 `bind` 后诚实省略（不拿更早成功轮次做假差）；`usage` 保留原始兼容值。
+- **精简返回体（`detail: "compact"`，默认）**：省略全仓无关脏文件列表、已完成作业命令明细等冗余元数据，**不压缩任何对话上下文**；需全量字段时传 `detail: "full"`。启动回包、终态 compact JSON 与 `history` 均透出生效 `model`；跨模型续聊提示归入 `warnings: ["model_mismatch_on_resume"]`，不污染 `errors` / `last_error`。`last_message` 默认上限 `6000` 字符并按 Markdown 代码块/表格/段落与 UTF-16 代理对安全边界切分；被截断时支持通过 `worker_inspect(job_id, section='last_message', offset=..., max_chars=200000)` 无限分页读取（返回含 `total_chars` / `next_offset`，并附 `last_message_file` 绝对路径）。
+- **诚实用量口径**：Codex 的 `session_usage` 为会话累计；`turn_usage` 仅在紧邻基线有效且满足单调性与 `cached <= input` 时计算本轮增量；超时缺 usage、手动 `bind` 或基线异常时诚实省略 `turn_usage`，同时给出 `turn_usage_unavailable_reason` 与跨轮参考 `usage_delta_since_last_recorded`（及 `usage_delta_since_job_id`）；`usage` 保留原始兼容值。
 - **Git 审计与 `bwrap` 告警**：
   - `removed_untracked_files` 标记清理原有未跟踪文件，不触发越界；
   - `edited_ignored_files` 仅针对手工编辑事件补报忽略文件并参与 `allowed_paths` 校验（正常构建生成的 `.gitignore` 产物不触发越界），且内容不进入 `turn.patch`；
@@ -268,7 +270,7 @@ commandcodex history [--conversation ID] [--limit N] [--offset N] [--json]
 commandcodex diff <job_id>                                          # 查看某轮不可变 turn.patch
 commandcodex sessions                                               # 列出全部 1:1 会话绑定与累计用量
 commandcodex list [limit]                                           # 列出最近作业
-commandcodex gc [--keep N] [--days D] [--dry-run]                   # 清理旧运行产物（自动保护运行中与绑定引用作业）
+commandcodex gc [--keep N] [--days D] [--dry-run]                   # 清理旧运行产物（严格保护运行中与绑定作业，绑定损坏时拒删）
 commandcodex doctor                                                 # 一键体检 Node / Codex / agy / 插件版本 / hooks / config.toml
 ```
 
@@ -311,9 +313,9 @@ Takeover command: cd /repo/commandcodex && codex resume 01a24451-8216-78b1-a922-
 | `COMMANDCODEX_MAX_WAIT_SECONDS` | `55`，同步等待上限（可配 `5–300`） |
 | `COMMANDCODEX_DEFAULT_TIMEOUT_SECONDS` | `3600`，作业墙钟超时上限；`0` 关闭 |
 | `COMMANDCODEX_DEFAULT_IDLE_TIMEOUT_SECONDS` | `0`（默认关闭）；正值（`10–86400`）启用连续静默自动终止 |
-| `COMMANDCODEX_MAX_BRIEF_CHARS` | `4800`，最终回复摘要上限（按段落/行/Markdown 链接边界切分） |
+| `COMMANDCODEX_MAX_BRIEF_CHARS` | `6000`，最终回复摘要上限（可配 `500–50000`，按 Markdown 代码块/表格/段落边界安全切分） |
 | `COMMANDCODEX_DETACH_JOBS` | `true`；独立 per-job `_runner` 进程存活，设 `false` 时随 MCP 退出取消 |
-| `COMMANDCODEX_MAX_LOG_BYTES` | `10485760`（10 MiB），每个事件/stderr 日志硬上限 |
+| `COMMANDCODEX_MAX_LOG_BYTES` | `52428800`（50 MiB），每个事件/stderr 日志上限（`events.jsonl` 另保留 256 KiB 关键终态事件保底配额） |
 | `COMMANDCODEX_DEFAULT_MODEL` | 不覆盖 CLI 默认模型 |
 | `COMMANDCODEX_EXTRA_ARGS` | 额外 CLI 透传参数，推荐 JSON 数组 |
 | `COMMANDCODEX_EXECUTOR_CHARTER` | 首轮执行宪章（严守规格、禁半途停工、禁打太极、原生 `apply_patch`、放行构建产物并禁只读 `bwrap` 套壳）；设 `off` 可关闭 |
@@ -332,9 +334,9 @@ Takeover command: cd /repo/commandcodex && codex resume 01a24451-8216-78b1-a922-
 <summary><strong>为什么 AGY 侧看不到 Codex 完整的实时思考（thinking）过程？</strong></summary>
 
 这是刻意设计：**上下文强隔离**是 `commandcodex` 的核心原则。Codex 的 `reasoning` 全量持久化在每次运行的 `reasoning.md`，不会喂入 AGY 主对话，避免白耗主控上下文或把防御式废话带偏 AGY。
-- 后台 `wait.mjs` 每 60s 只吐一行 `[hb] 211s thinking (idle 15s)`，用零冗余的 `idle` 秒数区分“在活跃吐事件”与“长时间静默”；
+- 后台 `wait.mjs` 每 60s 只吐一行 `[hb] 211s thinking (idle 15s)`，进入 `verify_commands` 时播报 `phase=verifying` 与 `files=N`，长命令/重复循环/临近超时给出 `same cmd Xm` / `repeated xN` / `timeout in Xm` 预警，绝不泄露思考正文；
 - 人类想实时围观思考摘要，开一个终端跑 `commandcodex watch` 即可；
-- AGY 事后真要排查细节，随时按需调 `worker_inspect(job_id, section="reasoning")`。
+- AGY 事后真要排查细节，随时按需调 `worker_inspect(job_id, section="reasoning", offset=0)` 分页读取。
 
 </details>
 

@@ -151,7 +151,8 @@ test("live, replayed, terminal and recovered briefs agree on warnings and retain
   assert.equal(peerStatus().errors, undefined);
   const completed = await f.finish(job);
   const file = f.store.artifactPath(job.job_id, "last-message.md");
-  const hint = `last_message truncated; call worker_inspect(job_id, section='last_message', max_chars=50000) to read the full reply (also saved at ${file}).`;
+  const shown = completed.last_message!.length;
+  const hint = `last_message truncated (${shown}/${reply.length} chars); call worker_inspect(job_id, section='last_message', offset=${shown}, max_chars=200000) to read more (full reply saved at ${file}).`;
   assert.ok(completed.hint!.startsWith(hint));
   assert.equal(completed.status, "completed");
   assert.equal(completed.errors, undefined);
@@ -359,7 +360,7 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await Promise.all([client.connect(ct), server.connect(st)]);
   t.after(async () => { await client.close(); await server.close(); });
-  assert.equal(client.getServerVersion()?.version, "1.2.5");
+  assert.equal(client.getServerVersion()?.version, "2.0.0");
   const call = (name: string, args: Record<string, unknown>) => client.callTool({ name, arguments: args });
 
   const string = { type: "string" }, nonempty = { type: "string", minLength: 1 }, bool = { type: "boolean" };
@@ -384,8 +385,9 @@ test("all seven MCP input schemas retain their constraints while optional nulls 
       session_id: string, cwd: string, worker: string, limit: integer(1, 200), offset: { type: "integer", minimum: 0 } },
     worker_status: { ...control, limit: integer(1, 50) }, worker_cancel: control,
     worker_wait: { ...control, wait_seconds: { type: "number", minimum: 1, maximum: 300 } },
-    worker_inspect: { job_id: nonempty, section: choices("summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff", "failed_commands"),
-      tail_lines: integer(1, 1000), max_chars: integer(500, 50000) },
+    worker_inspect: { job_id: nonempty, conversation_id: string,
+      section: choices("summary", "last_message", "events", "stderr", "prompt", "diff", "reasoning", "turn_diff", "failed_commands"),
+      tail_lines: integer(1, 1000), offset: { type: "integer", minimum: 0 }, max_chars: integer(500, 200000) },
   };
   const required: Record<string, Record<string, string>> = {
     worker_send: { message: "hello", cwd: f.cwd }, worker_review: { cwd: f.cwd }, worker_session: { action: "list" },

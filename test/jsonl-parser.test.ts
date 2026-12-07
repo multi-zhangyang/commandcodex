@@ -130,11 +130,12 @@ test("reasoning capture replaces lifecycle updates, deduplicates, and remains bo
     parser.parseLine(JSON.stringify({ type, item: { id: "r1", type: "reasoning", text } }));
   }
   assert.deepEqual(parser.getSnapshot().reasoningBlocks, ["Inspecting the store"]);
-  for (let i = 0; i < 100; i++) parser.parseLine(JSON.stringify({ type: "item.completed", item: { id: `r${i + 2}`, type: "reasoning", text: `block-${i}` } }));
-  assert.equal(parser.getSnapshot().reasoningBlocks.length, 80);
-  parser.parseLine(JSON.stringify({ type: "item.completed", item: { id: "large", type: "reasoning", text: "中文🙂".repeat(100000) } }));
+  for (let i = 0; i < 520; i++) parser.parseLine(JSON.stringify({ type: "item.completed", item: { id: `r${i + 2}`, type: "reasoning", text: `block-${i}` } }));
+  assert.equal(parser.getSnapshot().reasoningBlocks.length, 500);
+  assert.equal(parser.getSnapshot().reasoningTruncated, true);
+  parser.parseLine(JSON.stringify({ type: "item.completed", item: { id: "large", type: "reasoning", text: "中文🙂".repeat(300000) } }));
   const blocks = parser.getSnapshot().reasoningBlocks;
-  assert.ok(blocks.reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= 128 * 1024);
+  assert.ok(blocks.reduce((sum, text) => sum + Buffer.byteLength(text), 0) <= 2 * 1024 * 1024);
   assert.ok(blocks.every((text) => !text.includes("�")));
   parser.parseLine('{"type":"turn.failed","error":{"message":"failed despite exit zero"}}');
   assert.equal(parser.getSnapshot().turnFailed, true);

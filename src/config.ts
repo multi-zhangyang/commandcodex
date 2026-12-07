@@ -16,7 +16,7 @@ export function defaultWaitDir(): string {
   return path.join(process.platform === "win32" ? os.tmpdir() : "/tmp", "commandcodex-" + (process.getuid?.() ?? "user"));
 }
 
-export const DEFAULT_MAX_BRIEF_CHARS = 4800;
+export const DEFAULT_MAX_BRIEF_CHARS = 6000;
 
 export const DEFAULT_EXECUTOR_CHARTER =
   "[Executor charter: You are the backend/implementation engineer paired 1:1 with the lead architect (Antigravity). " +
@@ -33,6 +33,7 @@ export const DEFAULT_EXECUTOR_CHARTER =
   "No hedging or shallow 'undetermined': do not hide behind evasive disclaimers ('insufficient to prove', 'cannot guarantee', 'undetermined'). When tests fail, target metrics miss, or anomalous outputs appear, inspect core source and intermediate data, form at least one falsifiable root-cause hypothesis backed by quantitative evidence, and either verify a fix within allowed_paths or report the exact fix needed. " +
   "Sanity-check fitted parameters and scoring rules: after changing thresholds, weights, or gating logic, check for degenerate boundaries (mutually shadowing thresholds, simplex/normalization violations, empty-set division by zero, metric false positives) against at least one real or boundary case. " +
   "Direct local binaries only: invoke local binaries directly (e.g. ./node_modules/.bin/*, local venv python) when package-manager checks fail; never copy node_modules or large directories into /tmp — report the exact blocker instead. " +
+  "Bound any long download, server startup, or retry loop with an explicit timeout and clean up background processes before exiting; never leave unbounded background daemons (&) or infinite retries running. " +
   "Lead with the point and keep your final reply terse: clear verdict first, changed files, exact verification output, and concrete blockers only.]";
 
 export function parseExecutorCharter(raw: string | undefined): string | undefined {
@@ -90,7 +91,11 @@ export function inspectCodexConfig(env: NodeJS.ProcessEnv = process.env): {
     const raw = fs.readFileSync(configPath, "utf8").replace(/^\uFEFF/, "")
       .replace(TOML_TOKENS, (token) => {
         if (token.startsWith("#")) return "";
-        const singleLine = token.replace(/^("""|''')\r?\n/, "$1");
+        let singleLine = token.replace(/^("""|''')\r?\n/, "$1");
+        if (singleLine.startsWith('"""')) {
+          singleLine = singleLine.replace(/\\(?:[ \t]*\r?\n[ \t\r\n]*|[^\r\n])/g,
+            (escape) => escape.includes("\n") ? "" : escape);
+        }
         return /[\r\n]/.test(singleLine) ? '""' : singleLine;
       });
     for (const line of raw.split(/\r?\n/)) {
@@ -130,6 +135,7 @@ export function parseExtraArgs(raw?: string): string[] {
   let current = "";
   let quote: "'" | '"' | null = null;
   let escape = false;
+  let hasToken = false;
 
   for (const ch of trimmed) {
     if (escape) {
@@ -139,6 +145,7 @@ export function parseExtraArgs(raw?: string): string[] {
     }
     if (ch === "\\" && quote !== "'") {
       escape = true;
+      hasToken = true;
       continue;
     }
     if (quote) {
@@ -151,18 +158,21 @@ export function parseExtraArgs(raw?: string): string[] {
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      hasToken = true;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (current.length > 0) {
+      if (hasToken) {
         args.push(current);
         current = "";
+        hasToken = false;
       }
       continue;
     }
     current += ch;
+    hasToken = true;
   }
-  if (current.length > 0) {
+  if (hasToken) {
     args.push(current);
   }
   return args;
@@ -286,7 +296,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     )),
     maxLogBytes: parseIntBounded(
       env.COMMANDCODEX_MAX_LOG_BYTES,
-      10 * 1024 * 1024,
+      50 * 1024 * 1024,
       4096,
       500 * 1024 * 1024,
     ),
@@ -315,7 +325,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       env.COMMANDCODEX_MAX_BRIEF_CHARS,
       DEFAULT_MAX_BRIEF_CHARS,
       500,
-      20000,
+      50000,
     ),
     executorCharter: parseExecutorCharter(env.COMMANDCODEX_EXECUTOR_CHARTER),
   };

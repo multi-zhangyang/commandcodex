@@ -20,6 +20,7 @@ import type {
 } from "../types.js";
 
 const execFileAsync = promisify(execFile);
+export const CODEX_MAX_LINE_BYTES = 32 * 1024 * 1024;
 
 function* codexOptions(args: string[]) {
   for (let i = 0; i < args.length; i++) {
@@ -275,7 +276,10 @@ export class CodexExecDriver implements WorkerDriver {
     requireTurnCompleted: true, usageMode: "cumulative",
   };
 
-  constructor(private readonly codexBin: string) {}
+  constructor(
+    private readonly codexBin: string,
+    private readonly maxLineBytes = CODEX_MAX_LINE_BYTES,
+  ) {}
 
   sanitizeReadOnlyArgs(args: string[]): string[] {
     return filterReadOnlySafeArgs(args);
@@ -300,6 +304,10 @@ export class CodexExecDriver implements WorkerDriver {
     const env = buildAugmentedEnv(req.env ?? process.env);
     const resolved = resolveBinary(this.codexBin, env.PATH) ?? this.codexBin;
     const args = this.argsForRequest(req, env);
+    const stdout = createBoundedLineReader((line, truncated) => {
+      if (truncated) callbacks.onLineTruncated?.();
+      if (line.trim().length > 0) callbacks.onStdoutLine(line, truncated);
+    }, this.maxLineBytes);
 
     const child = spawn(resolved, args, {
       cwd: req.cwd,
@@ -310,11 +318,8 @@ export class CodexExecDriver implements WorkerDriver {
 
     callbacks.onSpawned?.(child.pid);
 
-    const stdout = createBoundedLineReader((line, truncated) => {
-      if (truncated) callbacks.onLineTruncated?.();
-      if (line.trim().length > 0) callbacks.onStdoutLine(line);
-    }, 4 * 1024 * 1024);
     let exited = false;
+    let pipeDrainTimedOut = false;
     let killTimer: NodeJS.Timeout | undefined;
     let drainTimer: NodeJS.Timeout | undefined;
 
@@ -331,7 +336,7 @@ export class CodexExecDriver implements WorkerDriver {
         killTimer = undefined;
       }
       stdout.flush();
-      callbacks.onExit({ exitCode, signal, error });
+      callbacks.onExit({ exitCode, signal, error, ...(pipeDrainTimedOut && { pipeDrainTimedOut }) });
     };
 
     child.stdout.on("data", (chunk: Buffer) => {
@@ -351,6 +356,7 @@ export class CodexExecDriver implements WorkerDriver {
     child.on("exit", (code, signal) => {
       if (exited) return;
       drainTimer = setTimeout(() => {
+        pipeDrainTimedOut = true;
         child.stdout.destroy();
         child.stderr.destroy();
         finish(code, signal);

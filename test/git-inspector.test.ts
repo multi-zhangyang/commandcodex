@@ -152,7 +152,8 @@ test("turn patch budgets are explicit and UTF-8 safe; unborn HEAD has no baselin
 test("allowed paths normalize separators and directory prefixes without matching siblings", () => {
   const files = ["src/mcp/server.ts", "src/mcp2/server.ts", "test/a.ts", "README.md"];
   assert.equal(findUnexpectedChangedFiles(files), undefined);
-  assert.deepEqual(findUnexpectedChangedFiles(files, ["./src/mcp/", "test\\a.ts"]), ["README.md", "src/mcp2/server.ts"]);
+  assert.deepEqual(findUnexpectedChangedFiles(files, ["./src/mcp/", "test\\a.ts"]),
+    process.platform === "win32" ? ["README.md", "src/mcp2/server.ts"] : ["README.md", "src/mcp2/server.ts", "test/a.ts"]);
   assert.deepEqual(findUnexpectedChangedFiles(files, ["src/mcp", "README.md"]), ["src/mcp2/server.ts", "test/a.ts"]);
   assert.deepEqual(findUnexpectedChangedFiles(files, []), [...files].sort());
   assert.deepEqual(findUnexpectedChangedFiles(files, ["."]), []);

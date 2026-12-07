@@ -18,11 +18,11 @@ process.stdin.on("end", () => {
   process.stderr.write("worker diagnostic\\n");
 });`;
 
-function nodeDriver(overrides: Partial<GenericWorkerConfig> = {}): GenericExecDriver {
+function nodeDriver(overrides: Partial<GenericWorkerConfig> = {}, maxLineBytes?: number): GenericExecDriver {
   return new GenericExecDriver({
     name: "generic", command: process.execPath,
     args: ["-e", ECHO_SCRIPT, "--", "base argument"], ...overrides,
-  });
+  }, maxLineBytes);
 }
 
 function request(overrides: Partial<WorkerRunRequest> = {}): WorkerRunRequest {
@@ -119,7 +119,7 @@ test("GenericExecDriver bounds oversized output lines and recovers for subsequen
   const script = `process.stdin.resume(); process.stdin.on("end", () => {
     process.stdout.write("x".repeat(2 * 1024 * 1024) + "\\r\\nnext\\n" + "y".repeat(512 * 1024));
   });`;
-  const run = await runDriver(nodeDriver({ args: ["-e", script] }));
+  const run = await runDriver(nodeDriver({ args: ["-e", script] }, 256 * 1024));
   assert.equal(run.result.exitCode, 0);
   assert.deepEqual(run.lines, [
     "x".repeat(256 * 1024) + "...(line truncated)",

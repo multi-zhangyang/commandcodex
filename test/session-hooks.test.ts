@@ -108,7 +108,11 @@ test("SessionStart offers one usable wait action for running jobs and the reply 
   fs.mkdirSync(path.join(waitDir, "jobs"), { recursive: true });
   fs.writeFileSync(waitScript, "");
   assertFallback(runningNotice());
-  fs.writeFileSync(path.join(waitDir, "jobs", "job-running.json"), '{"status":"running"}');
+  const heartbeat = `supervisor-${process.pid}.hb`;
+  fs.writeFileSync(path.join(waitDir, heartbeat), "");
+  fs.writeFileSync(path.join(waitDir, "jobs", "job-running.json"), JSON.stringify({
+    job_id: "job-running", status: "running", heartbeat_file: heartbeat,
+  }));
   const live = runningNotice();
   assert.match(live, /Active job phase: testing \(running: pytest\)/);
   assert.ok(live.includes(`Resume waiting with await_command: ${shellQuote(process.execPath)} ${shellQuote(waitScript)} job-running`));

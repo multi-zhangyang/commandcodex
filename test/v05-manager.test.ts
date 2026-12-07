@@ -67,8 +67,9 @@ test("context packets have a strict character budget and are injected on fresh s
   const packet = { goal: "Implement the contract", decisions: ["one serial worker"], constraints: ["no schema migration"], files: ["src/app.ts"], verify_commands: ["npm test"] };
   assert.match(formatContextPacket(packet), /^\[Context handoff\]/);
   assert.match(formatContextPacket(packet), /one serial worker/);
-  assert.ok(formatContextPacket({ goal: "x".repeat(20000) }).length <= 8000);
-  assert.match(formatContextPacket({ goal: "x".repeat(20000) }), /truncated/);
+  assert.match(formatContextPacket({ goal: "x".repeat(20000) }), /Goal: x/);
+  assert.ok(formatContextPacket({ goal: "x".repeat(40000) }).length <= 32000);
+  assert.match(formatContextPacket({ goal: "x".repeat(40000) }), /truncated/);
   assert.equal(formatContextPacket(packet, 0), "");
   await f.manager.send({ cwd: f.cwd, message: "first", contextPacket: packet, reasoningEffort: "high" });
   assert.match(f.requests[0].prompt, /Context handoff/);

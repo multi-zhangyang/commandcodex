@@ -9,7 +9,7 @@ import { createDriverRegistry } from "../src/drivers/registry.js";
 
 test("loadConfig supplies bounded log limits and worker configuration sources", () => {
   const defaults = loadConfig({});
-  assert.equal(defaults.maxLogBytes, 10 * 1024 * 1024);
+  assert.equal(defaults.maxLogBytes, 50 * 1024 * 1024);
   assert.equal(defaults.workersFile, path.join(os.homedir(), ".commandcodex", "workers.json"));
   assert.equal(defaults.workersJson, undefined);
   assert.equal(loadConfig({ COMMANDCODEX_MAX_LOG_BYTES: "1" }).maxLogBytes, 4096);
@@ -132,7 +132,7 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   assert.match(defaults.executorCharter!, /paper-trail\/explanatory comments/);
   assert.match(defaults.executorCharter!, /Sanity-check fitted parameters/);
   assert.match(defaults.executorCharter!, /never copy node_modules/);
-  assert.equal(defaults.maxBriefChars, 4800);
+  assert.equal(defaults.maxBriefChars, 6000);
   assert.equal(defaults.detachJobs, true);
   assert.equal(loadConfig({ COMMANDCODEX_DETACH_JOBS: "false" }).detachJobs, false);
   assert.equal(loadConfig({ COMMANDCODEX_DETACH_JOBS: "0" }).detachJobs, false);
@@ -160,6 +160,7 @@ test("v0.6 charter, maxBriefChars, and maxWaitSeconds (up to 300s) bounds", () =
   });
   assert.equal(clamped.maxWaitSeconds, 300);
   assert.equal(clamped.maxBriefChars, 500);
+  assert.equal(loadConfig({ COMMANDCODEX_MAX_BRIEF_CHARS: "60000" }).maxBriefChars, 50000);
 });
 
 test("execution and idle timeout configuration accepts zero and bounds valid integers", () => {

@@ -136,6 +136,7 @@ test("RunStore tailLines counts actual lines, including files with a final newli
   fs.writeFileSync(file, "first\nsecond\nlast\n");
   assert.deepEqual(store.readArtifact(jobId, "stderr", { tailLines: 1 }), {
     file_path: file, content: "last\n", truncated: true,
+    total_chars: 18, offset: 13, returned_chars: 5,
   });
   assert.equal(store.readArtifact(jobId, "stderr", { tailLines: 3 }).truncated, false);
   fs.writeFileSync(file, "first\nsecond\nlast");
@@ -145,12 +146,14 @@ test("RunStore tailLines counts actual lines, including files with a final newli
   assert.equal(clipped.truncated, true);
 });
 
-test("RunStore discards an oversized unterminated line when its start is outside the byte window", (t) => {
+test("RunStore previews oversized unterminated lines whose start is outside the byte window", (t) => {
   const { store, jobId } = createStore(t);
   for (const section of ["events", "stderr"] as const) {
     fs.writeFileSync(store.artifactPath(jobId, section === "events" ? "events.jsonl" : "stderr.log"), "x".repeat(100_000));
     const artifact = store.readArtifact(jobId, section, { maxChars: 500 });
-    assert.equal(artifact.content, "");
+    assert.equal(artifact.content.length, 500);
+    if (section === "events") assert.match(artifact.content, /^x+\.\.\.\(event line truncated\)$/);
+    else assert.equal(artifact.content, "x".repeat(500));
     assert.equal(artifact.truncated, true);
   }
 });
@@ -161,6 +164,7 @@ test("RunStore reports unclipped small artifacts and missing logs accurately", (
   store.appendEventLine(jobId, '{"ok":true}');
   assert.deepEqual(store.readArtifact(jobId, "events"), {
     file_path: store.artifactPath(jobId, "events.jsonl"), content: '{"ok":true}\n', truncated: false,
+    total_chars: 12, offset: 0, returned_chars: 12,
   });
 });
 
